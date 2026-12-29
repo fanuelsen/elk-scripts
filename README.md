@@ -8,8 +8,10 @@ Automated deployment of Elasticsearch, Kibana and Fleet Server with Docker.
 |--------|-----------|--------------|
 | `elk-docker-install.sh` | Any Debian-based system (amd64) | Installs Docker and the Elastic Stack |
 | `debian13-elk-docker.sh` | A Proxmox VE host (8.0 or newer) | Creates a Debian 13 VM that runs the installer above on its first boot |
+| `debian13-elk-docker.sh --cluster` | A Proxmox VE host (8.0 or newer) | Creates one VM per Elasticsearch node plus one for Kibana and Fleet Server |
 
-Both end up with the same installation in `/opt/elk`.
+All of them end up with an installation in `/opt/elk` that is managed the
+same way.
 
 ## Quick start
 
@@ -31,6 +33,17 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/fanuelsen/elk-scripts/re
 The script prints the VM login and the `elastic` password at the end. The stack
 installs itself inside the VM on first boot, which takes about 10 minutes.
 Follow it inside the VM with `journalctl -fu elk-firstboot`.
+
+### Proxmox VE (cluster on separate VMs)
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/fanuelsen/elk-scripts/refs/heads/main/debian13-elk-docker.sh
+bash debian13-elk-docker.sh --cluster
+```
+
+This creates three Elasticsearch VMs and one VM for Kibana and Fleet Server,
+waits until the whole cluster is running (about 20 minutes) and prints the
+addresses and passwords. See [Cluster on separate VMs](#cluster-on-separate-vms).
 
 ## What you get
 
@@ -76,6 +89,7 @@ Set these as environment variables, for example
 | `ELK_USERNS_REMAP` | `auto` | `auto` enables it only on a fresh Docker install; `yes` / `no` |
 | `ELK_SKIP_FLEET` | `no` | `yes` skips the Fleet Server setup |
 | `ELASTIC_PASSWORD`, `KIBANA_PASSWORD` | random | Preset passwords for a new installation |
+| `ELK_ROLE`, `ELK_NODE_NAME`, `ELK_ES_HOSTS` | `all` | Run only one part of a [cluster on separate VMs](#cluster-on-separate-vms) |
 
 `--yes` skips the confirmation prompt. `--renew-certs` issues new TLS
 certificates on an existing installation (see Troubleshooting).
@@ -128,7 +142,80 @@ The VM gets:
   otherwise it downloads it from GitHub.
 
 The certificates are issued for the IP address the VM has on its first boot.
-Give the VM a static address or a DHCP reservation.
+Give the VM a DHCP reservation, or a static address from the start:
+
+```bash
+IP_ADDRESS=192.168.1.50/24 GATEWAY=192.168.1.1 bash debian13-elk-docker.sh --yes
+```
+
+`DNS` sets the DNS server and defaults to the gateway.
+
+## Cluster on separate VMs
+
+`debian13-elk-docker.sh --cluster` gives every Elasticsearch node its own VM
+and puts Kibana and Fleet Server on another one. Each VM runs Docker with the
+same `/opt/elk` layout as the single-VM setup, but only its own part of the
+stack. Unlike three nodes inside one VM, this survives the loss of a VM, and
+the nodes can be upgraded one at a time while the cluster keeps running.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `VM_PREFIX` | `elk` | VM names: `<prefix>-es01` ..., `<prefix>-kibana` |
+| `ES_COUNT` | `3` | Elasticsearch VMs (1, 3 or 5) |
+| `ES_RAM_SIZE`, `ES_DISK_SIZE`, `ES_CORE_COUNT` | `8192`, `50`, `4` | Size of each Elasticsearch VM (MB, GB, cores) |
+| `KIBANA_RAM_SIZE`, `KIBANA_DISK_SIZE`, `KIBANA_CORE_COUNT` | `4096`, `30`, `2` | Size of the Kibana and Fleet Server VM |
+| `CLUSTER_IPS` | DHCP | Static addresses, comma separated: Elasticsearch VMs first, Kibana VM last |
+| `GATEWAY`, `DNS`, `IP_PREFIX` | none, the gateway, `24` | Network settings for `CLUSTER_IPS` |
+
+`STORAGE`, `BRIDGE`, `VLAN`, `SSH_PUBKEY_FILE` and `STACK_VERSION` work as
+above. The VMs get the next free VM IDs.
+
+```bash
+STORAGE=local-lvm GATEWAY=192.168.1.1 \
+  CLUSTER_IPS=192.168.1.51,192.168.1.52,192.168.1.53,192.168.1.54 \
+  bash debian13-elk-docker.sh --cluster --yes
+```
+
+The nodes find each other by IP address, and the certificates are issued for
+those addresses. Use `CLUSTER_IPS`, or make DHCP reservations for the
+addresses the VMs got, before you rely on the cluster.
+
+How it is put together:
+
+- The Proxmox script creates the CA and all certificates on the Proxmox host
+  and copies each VM only its own key pair through the QEMU guest agent. The
+  CA private key ends up in `/opt/elk/ca` on the Kibana VM, readable by root
+  only, and is not kept on the Proxmox host.
+- Elasticsearch publishes ports 9200 (HTTPS) and 9300 (transport, TLS) on
+  each node VM. Kibana, Fleet Server and the agents use all nodes.
+- Inside the VMs the same installer runs with `ELK_ROLE=es` or
+  `ELK_ROLE=kibana`. `ELK_NODE_NAME` and `ELK_ES_HOSTS`
+  (`es01=<ip>,es02=<ip>,...`) describe the cluster; they are stored in
+  `/opt/elk/.env`.
+
+### Upgrading a cluster
+
+One VM at a time: the Elasticsearch nodes first, the Kibana VM last. On each
+VM:
+
+```bash
+sudo STACK_VERSION=9.6.1 elk-docker-install.sh --yes
+```
+
+On an Elasticsearch node the installer refuses to start unless the cluster is
+green, pauses shard allocation, restarts the node with the new version, and
+waits until the node is back and the cluster is green again. Then move on to
+the next VM. Since every VM is a small, single-purpose machine, you can also
+take a Proxmox snapshot of it right before its upgrade.
+
+### Replacing certificates in a cluster
+
+The service certificates are valid for 3 years, the CA for 10. To replace
+them, issue new ones with the CA in `/opt/elk/ca` on the Kibana VM, put them
+in `/opt/elk/certs/<name>/` on the VM they belong to, and run
+`sudo elk-docker-install.sh --renew-certs` there (Elasticsearch nodes one at a
+time). Each of those directories holds `ca/ca.crt`, `<name>/<name>.crt`
+(certificate followed by the CA certificate) and `<name>/<name>.key`.
 
 ## Enrolling Elastic Agents
 
@@ -172,7 +259,10 @@ sudo docker compose pull
 sudo docker compose up -d
 ```
 
-Read the Elastic upgrade notes before moving to a new major version.
+This restarts everything at once, so the stack is down for a few minutes. A
+[cluster on separate VMs](#upgrading-a-cluster) is upgraded one node at a
+time instead. Read the Elastic upgrade notes before moving to a new major
+version.
 
 ### Files
 
@@ -180,7 +270,8 @@ Read the Elastic upgrade notes before moving to a new major version.
 |------|-------------|
 | `/opt/elk/.env` | Settings and credentials |
 | `/opt/elk/docker-compose.yml` | Service definitions (generated) |
-| `/opt/elk/instances.yml` | Names and addresses in the certificates |
+| `/opt/elk/instances.yml` | Names and addresses in the certificates (not in a cluster on separate VMs) |
+| `/opt/elk/certs/` | Certificates of this VM (cluster on separate VMs only) |
 | `/opt/elk/ca.crt` | CA certificate to give to browsers and agents |
 | `/etc/systemd/system/elk-stack.service` | Starts the stack on boot |
 | `/etc/sysctl.d/99-elasticsearch.conf` | `vm.max_map_count`, only if it had to be raised |

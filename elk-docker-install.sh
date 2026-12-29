@@ -21,6 +21,15 @@
 #   ELK_SKIP_FLEET     yes to skip the Fleet Server setup     (default: no)
 #   ELK_ASSUME_YES     yes to skip the confirmation prompt    (same as --yes)
 #   ELASTIC_PASSWORD / KIBANA_PASSWORD   preset passwords for a new installation
+#
+# Cluster spread over several hosts (this is what debian13-elk-docker.sh --cluster uses):
+#   ELK_ROLE           all | es | kibana                      (default: all = everything on this host)
+#   ELK_NODE_NAME      es role: the name of this node, for example es01
+#   ELK_ES_HOSTS       es and kibana role: every node as name=ip, for example
+#                      es01=10.0.0.11,es02=10.0.0.12,es03=10.0.0.13
+#   ELK_FORCE          yes to upgrade a node although the cluster is not green
+#   These roles expect their certificates in $ELK_DIR/certs/<name>/ (ca/ca.crt,
+#   <name>/<name>.crt, <name>/<name>.key); the README describes the layout.
 
 set -Eeuo pipefail
 
@@ -43,7 +52,7 @@ for arg in "$@"; do
   --renew-certs) RENEW_CERTS="yes" ;;
   -h | --help)
     if [ -f "$0" ]; then
-      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
     else
       echo "Usage: elk-docker-install.sh [--yes] [--renew-certs]  (options are described in the README)"
     fi
@@ -193,32 +202,78 @@ fi
 
 # --------------------------------------------------------- configuration ----
 
-if [ "$EXISTING" = "yes" ]; then
-  # Installations made by older versions of this script always had 3 nodes.
-  DEFAULT_NODES="$(env_get ELK_NODES)"
-  DEFAULT_NODES="${DEFAULT_NODES:-3}"
-elif [ "$TOTAL_MEM_MB" -ge 15000 ]; then
-  DEFAULT_NODES="3"
-else
-  DEFAULT_NODES="1"
-fi
-NODES="${ELK_NODES:-$DEFAULT_NODES}"
-case "$NODES" in
-1) ES_NODES=(es01) ;;
-3) ES_NODES=(es01 es02 es03) ;;
-*) die "ELK_NODES must be 1 or 3 (got: $NODES)" ;;
+ROLE="$(pick ELK_ROLE "all")"
+case "$ROLE" in
+all | es | kibana) ;;
+*) die "ELK_ROLE must be all, es or kibana (got: $ROLE)" ;;
 esac
-if [ "$EXISTING" = "yes" ] && [ "$NODES" != "$DEFAULT_NODES" ]; then
-  die "Existing installation has $DEFAULT_NODES node(s); changing the node count of an existing cluster is not supported"
+if [ "$EXISTING" = "yes" ]; then
+  STORED_ROLE="$(env_get ELK_ROLE)"
+  if [ "$ROLE" != "${STORED_ROLE:-all}" ]; then
+    die "Existing installation has the role '${STORED_ROLE:-all}'; changing it to '$ROLE' is not supported"
+  fi
 fi
-if [ "$NODES" = "3" ] && [ "$TOTAL_MEM_MB" -lt 15000 ]; then
-  msg_warn "3 Elasticsearch nodes with ${TOTAL_MEM_MB}MB RAM leave little headroom; 16GB+ is recommended (or ELK_NODES=1)"
+OLD_STACK_VERSION="$(env_get STACK_VERSION)"
+
+# Cluster roles: the Elasticsearch nodes of the cluster, as name=ip pairs.
+NODE_NAME=""
+ES_HOSTS_SPEC=""
+ES_HOST_NAMES=()
+ES_HOST_IPS=()
+if [ "$ROLE" != "all" ]; then
+  ES_HOSTS_SPEC="$(pick ELK_ES_HOSTS "")"
+  [ -n "$ES_HOSTS_SPEC" ] || die "ELK_ROLE=$ROLE needs ELK_ES_HOSTS, for example es01=10.0.0.11,es02=10.0.0.12,es03=10.0.0.13"
+  IFS=',' read -r -a ES_HOST_ENTRIES <<<"${ES_HOSTS_SPEC// /}"
+  for entry in "${ES_HOST_ENTRIES[@]}"; do
+    if [[ ! "$entry" =~ ^[a-z][a-z0-9-]*=[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      die "ELK_ES_HOSTS entries must look like es01=10.0.0.11 (got: $entry)"
+    fi
+    ES_HOST_NAMES+=("${entry%%=*}")
+    ES_HOST_IPS+=("${entry#*=}")
+  done
+fi
+
+if [ "$ROLE" = "all" ]; then
+  if [ "$EXISTING" = "yes" ]; then
+    # Installations made by older versions of this script always had 3 nodes.
+    DEFAULT_NODES="$(env_get ELK_NODES)"
+    DEFAULT_NODES="${DEFAULT_NODES:-3}"
+  elif [ "$TOTAL_MEM_MB" -ge 15000 ]; then
+    DEFAULT_NODES="3"
+  else
+    DEFAULT_NODES="1"
+  fi
+  NODES="${ELK_NODES:-$DEFAULT_NODES}"
+  case "$NODES" in
+  1) ES_NODES=(es01) ;;
+  3) ES_NODES=(es01 es02 es03) ;;
+  *) die "ELK_NODES must be 1 or 3 (got: $NODES)" ;;
+  esac
+  if [ "$EXISTING" = "yes" ] && [ "$NODES" != "$DEFAULT_NODES" ]; then
+    die "Existing installation has $DEFAULT_NODES node(s); changing the node count of an existing cluster is not supported"
+  fi
+  if [ "$NODES" = "3" ] && [ "$TOTAL_MEM_MB" -lt 15000 ]; then
+    msg_warn "3 Elasticsearch nodes with ${TOTAL_MEM_MB}MB RAM leave little headroom; 16GB+ is recommended (or ELK_NODES=1)"
+  fi
+else
+  NODES="${#ES_HOST_NAMES[@]}"
+  ES_NODES=()
+  if [ "$ROLE" = "es" ]; then
+    NODE_NAME="$(pick ELK_NODE_NAME "")"
+    [[ " ${ES_HOST_NAMES[*]} " == *" $NODE_NAME "* ]] && [ -n "$NODE_NAME" ] ||
+      die "ELK_ROLE=es needs ELK_NODE_NAME set to one of: ${ES_HOST_NAMES[*]}"
+    ES_NODES=("$NODE_NAME")
+    SKIP_FLEET="yes"
+  fi
 fi
 if [ "$RENEW_CERTS" = "yes" ] && [ "$EXISTING" != "yes" ]; then
   die "--renew-certs needs an existing installation in $ELK_DIR"
 fi
 
-if [ "$NODES" = "3" ]; then
+if [ "$ROLE" = "es" ]; then
+  # The host runs nothing but this node: leave 1GB for the system.
+  DEFAULT_ES_MEM="$((TOTAL_MEM_MB - 1024))m"
+elif [ "$NODES" = "3" ]; then
   if [ "$TOTAL_MEM_MB" -ge 15000 ]; then DEFAULT_ES_MEM="2g"; else DEFAULT_ES_MEM="1536m"; fi
 else
   if [ "$TOTAL_MEM_MB" -ge 7500 ]; then DEFAULT_ES_MEM="4g"; else DEFAULT_ES_MEM="2g"; fi
@@ -260,9 +315,22 @@ else
   echo "    • Mode:           new installation"
 fi
 echo "    • Elastic Stack:  ${STACK_VERSION}"
-echo "    • Elasticsearch:  ${NODES} node(s), ${ES_MEM_LIMIT} memory limit each"
-echo "    • Kibana:         https://${ELK_HOST}:${KIBANA_PORT}"
-echo "    • Fleet Server:   $([ "$SKIP_FLEET" = "yes" ] && echo "skipped" || echo "https://${ELK_HOST}:${FLEET_PORT}")"
+case "$ROLE" in
+es)
+  echo "    • Role:           Elasticsearch node ${NODE_NAME} of ${NODES} (${ES_HOSTS_SPEC})"
+  echo "    • Elasticsearch:  https://${ELK_HOST}:${ES_PORT}, ${ES_MEM_LIMIT} memory limit"
+  ;;
+kibana)
+  echo "    • Role:           Kibana and Fleet Server for the cluster ${ES_HOSTS_SPEC}"
+  ;;
+*)
+  echo "    • Elasticsearch:  ${NODES} node(s), ${ES_MEM_LIMIT} memory limit each"
+  ;;
+esac
+if [ "$ROLE" != "es" ]; then
+  echo "    • Kibana:         https://${ELK_HOST}:${KIBANA_PORT}"
+  echo "    • Fleet Server:   $([ "$SKIP_FLEET" = "yes" ] && echo "skipped" || echo "https://${ELK_HOST}:${FLEET_PORT}")"
+fi
 echo "    • Directory:      ${ELK_DIR}"
 echo
 
@@ -411,6 +479,12 @@ STACK_VERSION=${STACK_VERSION}
 # Number of Elasticsearch nodes (do not change on an existing cluster)
 ELK_NODES=${NODES}
 
+# What this host runs: all, or one part of a cluster spread over several hosts
+# (es = one Elasticsearch node, kibana = Kibana and Fleet Server)
+ELK_ROLE=${ROLE}
+ELK_NODE_NAME=${NODE_NAME}
+ELK_ES_HOSTS=${ES_HOSTS_SPEC}
+
 # IP address or DNS name that browsers and Elastic Agents use to reach this host
 ELK_HOST=${ELK_HOST}
 
@@ -472,6 +546,197 @@ done
   done
 } >"$ELK_DIR/instances.yml"
 
+# Cluster roles get their certificates as files instead of creating them.
+# Inside the containers they must belong to root, which is another user on
+# the host when Docker remaps user namespaces.
+ROLE_CERTS=()
+if [ "$ROLE" = "es" ]; then ROLE_CERTS=("$NODE_NAME"); fi
+if [ "$ROLE" = "kibana" ]; then ROLE_CERTS=(kibana fleet-server); fi
+if [ "$ROLE" != "all" ]; then
+  rm -f "$ELK_DIR/instances.yml"
+  for name in "${ROLE_CERTS[@]}"; do
+    for file in "ca/ca.crt" "$name/$name.crt" "$name/$name.key"; do
+      [ -s "$ELK_DIR/certs/$name/$file" ] || die "Missing certificate file: $ELK_DIR/certs/$name/$file"
+    done
+  done
+  CERT_OWNER="0"
+  if grep -qs '"userns-remap"' /etc/docker/daemon.json; then
+    CERT_OWNER="$(awk -F: '$1 == "dockremap" {print $2; exit}' /etc/subuid)"
+    [ -n "$CERT_OWNER" ] || die "Docker userns-remap is enabled but /etc/subuid has no dockremap entry"
+  fi
+  chown -R "$CERT_OWNER:$CERT_OWNER" "$ELK_DIR/certs"
+  find "$ELK_DIR/certs" -type d -exec chmod 750 {} \;
+  find "$ELK_DIR/certs" -type f -exec chmod 640 {} \;
+  chmod 755 "$ELK_DIR/certs"
+  cp "$ELK_DIR/certs/${ROLE_CERTS[0]}/ca/ca.crt" "$CA_FILE"
+  chmod 644 "$CA_FILE"
+  if [ -d "$ELK_DIR/ca" ]; then
+    # The CA private key, when it is kept on this host: root only.
+    chown -R root:root "$ELK_DIR/ca"
+    chmod 700 "$ELK_DIR/ca"
+    find "$ELK_DIR/ca" -type f -exec chmod 600 {} \;
+  fi
+fi
+
+# Settings every Elasticsearch node has, whatever the layout.
+es_common() {
+  local name="$1"
+  cat <<EOF
+      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=certs/${name}/${name}.key
+      - xpack.security.http.ssl.certificate=certs/${name}/${name}.crt
+      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.key=certs/${name}/${name}.key
+      - xpack.security.transport.ssl.certificate=certs/${name}/${name}.crt
+      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.license.self_generated.type=\${LICENSE}
+      - xpack.ml.use_auto_machine_memory_percent=true
+    mem_limit: \${ES_MEM_LIMIT}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+EOF
+}
+
+# One Elasticsearch node of a cluster whose other nodes run on other hosts:
+# it talks to them through the ports published on the host.
+es_host_service() {
+  local name="$1" seeds="" i
+  for i in "${!ES_HOST_NAMES[@]}"; do
+    if [ "${ES_HOST_NAMES[$i]}" != "$name" ]; then seeds="${seeds:+$seeds,}${ES_HOST_IPS[$i]}:9300"; fi
+  done
+  cat <<EOF
+  ${name}:
+    container_name: ${name}
+    hostname: ${name}
+    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}
+    restart: unless-stopped
+    volumes:
+      - ./certs/${name}:/usr/share/elasticsearch/config/certs:ro
+      - esdata:/usr/share/elasticsearch/data
+    ports:
+      - "\${BIND_ADDRESS}:\${ES_PORT}:9200"
+      - "\${BIND_ADDRESS}:9300:9300"
+    environment:
+      - node.name=${name}
+      - cluster.name=\${CLUSTER_NAME}
+      - network.host=0.0.0.0
+      - network.publish_host=\${ELK_HOST}
+      - http.publish_port=\${ES_PORT}
+EOF
+  if [ "${#ES_HOST_NAMES[@]}" -eq 1 ]; then
+    echo "      - discovery.type=single-node"
+  else
+    echo "      - cluster.initial_master_nodes=$(
+      IFS=,
+      echo "${ES_HOST_NAMES[*]}"
+    )"
+    echo "      - discovery.seed_hosts=${seeds}"
+  fi
+  es_common "$name"
+}
+
+# kibana_service <certificate volume> <ELASTICSEARCH_HOSTS list entry>
+kibana_service() {
+  cat <<EOF
+    volumes:
+      - $1:/usr/share/kibana/config/certs:ro
+      - kibanadata:/usr/share/kibana/data
+    ports:
+      - "\${BIND_ADDRESS}:\${KIBANA_PORT}:5601"
+    environment:
+      - SERVERNAME=kibana
+      - SERVER_PUBLICBASEURL=https://\${ELK_HOST}:\${KIBANA_PORT}
+      - SERVER_SSL_ENABLED=true
+      - SERVER_SSL_CERTIFICATE=config/certs/kibana/kibana.crt
+      - SERVER_SSL_KEY=config/certs/kibana/kibana.key
+      - $2
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=\${KIBANA_PASSWORD}
+      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=\${XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY}
+      - XPACK_SECURITY_ENCRYPTIONKEY=\${XPACK_SECURITY_ENCRYPTIONKEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=\${XPACK_REPORTING_ENCRYPTIONKEY}
+    mem_limit: \${KIBANA_MEM_LIMIT}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+EOF
+}
+
+# fleet_service <certificate volume> <Elasticsearch URL> [one-shot service to wait for]
+fleet_service() {
+  cat <<EOF
+  # Started only when COMPOSE_PROFILES=fleet is set in .env (the installer
+  # does that once the service token exists).
+  fleet-server:
+    container_name: fleet-server
+    hostname: fleet-server
+    profiles: ["fleet"]
+    image: docker.elastic.co/elastic-agent/elastic-agent:\${STACK_VERSION}
+    restart: unless-stopped
+    depends_on:
+      kibana:
+        condition: service_healthy
+EOF
+  if [ -n "${3:-}" ]; then
+    echo "      $3:"
+    echo "        condition: service_completed_successfully"
+  fi
+  cat <<EOF
+    volumes:
+      - $1:/certs:ro
+      - fleetdata:/usr/share/elastic-agent/state
+    ports:
+      - "\${BIND_ADDRESS}:\${FLEET_PORT}:8220"
+    environment:
+      - FLEET_ENROLL=1
+      - FLEET_SERVER_ENABLE=1
+      - FLEET_SERVER_POLICY_ID=fleet-server-policy
+      - FLEET_SERVER_ELASTICSEARCH_HOST=$2
+      - FLEET_SERVER_ELASTICSEARCH_CA=/certs/ca/ca.crt
+      - FLEET_SERVER_SERVICE_TOKEN=\${FLEET_SERVICE_TOKEN}
+      - FLEET_SERVER_CERT=/certs/fleet-server/fleet-server.crt
+      - FLEET_SERVER_CERT_KEY=/certs/fleet-server/fleet-server.key
+      - FLEET_URL=https://fleet-server:8220
+      - FLEET_CA=/certs/ca/ca.crt
+    mem_limit: \${FLEET_MEM_LIMIT}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s --cacert /certs/ca/ca.crt https://localhost:8220/api/status | grep -q HEALTHY",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+EOF
+}
+
 es_service() {
   local name="$1" previous="$2" seeds="" node
   for node in "${ES_NODES[@]}"; do
@@ -508,39 +773,55 @@ es_service() {
     )"
     echo "      - discovery.seed_hosts=${seeds}"
   fi
-  cat <<EOF
-      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/${name}/${name}.key
-      - xpack.security.http.ssl.certificate=certs/${name}/${name}.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/${name}/${name}.key
-      - xpack.security.transport.ssl.certificate=certs/${name}/${name}.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=\${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: \${ES_MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-EOF
+  es_common "$name"
 }
 
+if [ "$ROLE" = "es" ]; then
+  {
+    echo "# Generated by elk-docker-install.sh. Settings live in .env."
+    echo "# Elasticsearch node ${NODE_NAME} of a cluster spread over several hosts."
+    echo "name: elk"
+    echo
+    echo "services:"
+    es_host_service "$NODE_NAME"
+    echo "volumes:"
+    echo "  esdata:"
+  } >"$COMPOSE_FILE"
+elif [ "$ROLE" = "kibana" ]; then
+  ES_URL_LIST=""
+  for ip in "${ES_HOST_IPS[@]}"; do
+    ES_URL_LIST="${ES_URL_LIST:+$ES_URL_LIST,}\"https://${ip}:\${ES_PORT}\""
+  done
+  {
+    echo "# Generated by elk-docker-install.sh. Settings live in .env."
+    echo "# Kibana and Fleet Server for an Elasticsearch cluster on other hosts."
+    echo "name: elk"
+    echo
+    echo "services:"
+    echo "  kibana:"
+    echo "    container_name: kibana"
+    echo "    image: docker.elastic.co/kibana/kibana:\${STACK_VERSION}"
+    echo "    restart: unless-stopped"
+    kibana_service "./certs/kibana" "'ELASTICSEARCH_HOSTS=[${ES_URL_LIST}]'"
+    cat <<'COMPOSE_EOF'
+  # One-shot: the Fleet Server agent runs as uid 1000 and keeps its enrollment
+  # in this volume, which is created belonging to root.
+  fleet-init:
+    container_name: fleet-init
+    profiles: ["fleet"]
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
+    user: "0"
+    entrypoint: ["/bin/sh", "-c", "chown 1000:0 /state && chmod 770 /state"]
+    volumes:
+      - fleetdata:/state
+
+COMPOSE_EOF
+    fleet_service "./certs/fleet-server" "https://${ES_HOST_IPS[0]}:\${ES_PORT}" fleet-init
+    echo "volumes:"
+    echo "  kibanadata:"
+    echo "  fleetdata:"
+  } >"$COMPOSE_FILE"
+else
 {
   cat <<'COMPOSE_EOF'
 # Generated by elk-docker-install.sh. Settings live in .env.
@@ -660,78 +941,10 @@ COMPOSE_EOF
   done
   echo "      kibana-setup:"
   echo "        condition: service_completed_successfully"
-
-  cat <<'COMPOSE_EOF'
-    volumes:
-      - certs-kibana:/usr/share/kibana/config/certs:ro
-      - kibanadata:/usr/share/kibana/data
-    ports:
-      - "${BIND_ADDRESS}:${KIBANA_PORT}:5601"
-    environment:
-      - SERVERNAME=kibana
-      - SERVER_PUBLICBASEURL=https://${ELK_HOST}:${KIBANA_PORT}
-      - SERVER_SSL_ENABLED=true
-      - SERVER_SSL_CERTIFICATE=config/certs/kibana/kibana.crt
-      - SERVER_SSL_KEY=config/certs/kibana/kibana.key
-      - ELASTICSEARCH_HOSTS=https://es01:9200
-      - ELASTICSEARCH_USERNAME=kibana_system
-      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
-      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
-      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY}
-      - XPACK_SECURITY_ENCRYPTIONKEY=${XPACK_SECURITY_ENCRYPTIONKEY}
-      - XPACK_REPORTING_ENCRYPTIONKEY=${XPACK_REPORTING_ENCRYPTIONKEY}
-    mem_limit: ${KIBANA_MEM_LIMIT}
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  # Started only when COMPOSE_PROFILES=fleet is set in .env (the installer
-  # does that once the service token exists).
-  fleet-server:
-    container_name: fleet-server
-    hostname: fleet-server
-    profiles: ["fleet"]
-    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
-    restart: unless-stopped
-    depends_on:
-      kibana:
-        condition: service_healthy
-    volumes:
-      - certs-fleet-server:/certs:ro
-      - fleetdata:/usr/share/elastic-agent/state
-    ports:
-      - "${BIND_ADDRESS}:${FLEET_PORT}:8220"
-    environment:
-      - FLEET_ENROLL=1
-      - FLEET_SERVER_ENABLE=1
-      - FLEET_SERVER_POLICY_ID=fleet-server-policy
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
-      - FLEET_SERVER_ELASTICSEARCH_CA=/certs/ca/ca.crt
-      - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVICE_TOKEN}
-      - FLEET_SERVER_CERT=/certs/fleet-server/fleet-server.crt
-      - FLEET_SERVER_CERT_KEY=/certs/fleet-server/fleet-server.key
-      - FLEET_URL=https://fleet-server:8220
-      - FLEET_CA=/certs/ca/ca.crt
-    mem_limit: ${FLEET_MEM_LIMIT}
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s --cacert /certs/ca/ca.crt https://localhost:8220/api/status | grep -q HEALTHY",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-volumes:
-  certs:
-COMPOSE_EOF
+  kibana_service "certs-kibana" "ELASTICSEARCH_HOSTS=https://es01:9200"
+  fleet_service "certs-fleet-server" "https://es01:9200"
+  echo "volumes:"
+  echo "  certs:"
   for instance in "${ES_NODES[@]}" kibana fleet-server; do
     echo "  certs-${instance}:"
   done
@@ -741,7 +954,9 @@ COMPOSE_EOF
   echo "  kibanadata:"
   echo "  fleetdata:"
 } >"$COMPOSE_FILE"
-chmod 644 "$COMPOSE_FILE" "$ELK_DIR/instances.yml"
+chmod 644 "$ELK_DIR/instances.yml"
+fi
+chmod 644 "$COMPOSE_FILE"
 
 cat >/etc/systemd/system/elk-stack.service <<SYSTEMD_EOF
 [Unit]
@@ -771,63 +986,23 @@ msg_ok "Configuration written to ${ELK_DIR}"
 
 cd "$ELK_DIR"
 
-msg_info "Pulling Elastic Stack ${STACK_VERSION} images (this can take several minutes)"
-quiet docker compose --profile fleet pull -q
-msg_ok "Images pulled"
-
-if [ "$RENEW_CERTS" = "yes" ]; then
-  msg_info "Issuing new certificates and restarting the stack (this can take several minutes)"
-  RENEW_CERTS=1 docker compose up -d --force-recreate >>"$LOG_FILE" 2>&1
-  msg_ok "Certificates renewed, containers restarted"
-else
-  msg_info "Starting Elasticsearch and Kibana (this can take several minutes)"
-  quiet docker compose up -d
-  msg_ok "Containers started"
-fi
-
-wait_healthy() {
-  local container="$1" timeout="$2" elapsed=0 status
-  while [ "$elapsed" -lt "$timeout" ]; do
-    status="$(docker inspect -f '{{.State.Health.Status}}' "$container" 2>/dev/null || echo "missing")"
-    if [ "$status" = "healthy" ]; then return 0; fi
-    sleep 5
-    elapsed=$((elapsed + 5))
-  done
-  return 1
-}
-
-msg_info "Waiting for Elasticsearch"
-for node in "${ES_NODES[@]}"; do
-  if ! wait_healthy "$node" 600; then
-    die "Elasticsearch node $node did not become healthy. Check: cd $ELK_DIR && docker compose logs $node"
-  fi
-done
-msg_ok "Elasticsearch is healthy (${NODES} node(s))"
-
-msg_info "Waiting for Kibana"
-if ! wait_healthy kibana 600; then
-  die "Kibana did not become ready. Check: cd $ELK_DIR && docker compose logs kibana"
-fi
-msg_ok "Kibana is ready"
-
-# The CA certificate is what browsers and Elastic Agents need to trust.
-docker exec es01 cat config/certs/ca/ca.crt >"$CA_FILE"
-chmod 644 "$CA_FILE"
-CERT_EXPIRY="$(docker exec es01 cat config/certs/es01/es01.crt | openssl x509 -noout -enddate | cut -d= -f2)"
-CA_EXPIRY="$(openssl x509 -in "$CA_FILE" -noout -enddate | cut -d= -f2)"
-
-# -------------------------------------------------------------------- fleet ----
-
 RESPONSE_FILE="$(mktemp)"
 AUTH_FILE="$(mktemp)"
 TMP_FILES+=("$RESPONSE_FILE" "$AUTH_FILE")
 chmod 600 "$RESPONSE_FILE" "$AUTH_FILE"
 printf 'user = "elastic:%s"\n' "$ELASTIC_PASSWORD" >"$AUTH_FILE"
 
+# Where the installer reaches Elasticsearch: on this host, except for the
+# kibana role, which picks a node of the cluster below.
+ES_API_HOST="$API_HOST"
+
 # api <es|kibana> <METHOD> <path> [json-body]  ->  sets HTTP_CODE, body in $RESPONSE_FILE
 api() {
-  local port="$ES_PORT" args
-  if [ "$1" = "kibana" ]; then port="$KIBANA_PORT"; fi
+  local host="$ES_API_HOST" port="$ES_PORT" args
+  if [ "$1" = "kibana" ]; then
+    host="$API_HOST"
+    port="$KIBANA_PORT"
+  fi
   args=(-s --max-time 300 --cacert "$CA_FILE" -K "$AUTH_FILE" -X "$2"
     -H 'kbn-xsrf: true' -H 'Content-Type: application/json'
     -o "$RESPONSE_FILE" -w '%{http_code}')
@@ -837,7 +1012,7 @@ api() {
   local attempt
   for attempt in 1 2 3 4; do
     : >"$RESPONSE_FILE"
-    HTTP_CODE="$(curl "${args[@]}" "https://${API_HOST}:${port}$3" 2>>"$LOG_FILE")" || HTTP_CODE="000"
+    HTTP_CODE="$(curl "${args[@]}" "https://${host}:${port}$3" 2>>"$LOG_FILE")" || HTTP_CODE="000"
     echo "api $1 $2 $3 -> $HTTP_CODE (attempt $attempt)" >>"$LOG_FILE"
     case "$HTTP_CODE" in
     000 | 429 | 502 | 503 | 504) if [ "$attempt" -lt 4 ]; then sleep $((attempt * 15)); fi ;;
@@ -851,6 +1026,164 @@ api_fail() {
   head -c 600 "$RESPONSE_FILE" | sed 's/^/    /' >&2
   echo >&2
 }
+
+wait_healthy() {
+  local container="$1" timeout="$2" elapsed=0 status
+  while [ "$elapsed" -lt "$timeout" ]; do
+    status="$(docker inspect -f '{{.State.Health.Status}}' "$container" 2>/dev/null || echo "missing")"
+    if [ "$status" = "healthy" ]; then return 0; fi
+    sleep 5
+    elapsed=$((elapsed + 5))
+  done
+  return 1
+}
+
+msg_info "Pulling Elastic Stack ${STACK_VERSION} images (this can take several minutes)"
+quiet docker compose --profile fleet pull -q
+msg_ok "Images pulled"
+
+if [ "$ROLE" = "kibana" ]; then
+  # Use the first node that answers, so this also works while one is down.
+  msg_info "Looking for the Elasticsearch cluster"
+  ES_API_HOST=""
+  for attempt in 1 2 3 4 5 6; do
+    for ip in "${ES_HOST_IPS[@]}"; do
+      if curl -s -o /dev/null --max-time 10 --cacert "$CA_FILE" "https://${ip}:${ES_PORT}" 2>>"$LOG_FILE"; then
+        ES_API_HOST="$ip"
+        break 2
+      fi
+    done
+    sleep 10
+  done
+  [ -n "$ES_API_HOST" ] || die "No Elasticsearch node answers on port ${ES_PORT} (tried: ${ES_HOST_IPS[*]})"
+  msg_ok "Elasticsearch answers on ${ES_API_HOST}"
+
+  api es POST /_security/user/kibana_system/_password "{\"password\":\"${KIBANA_PASSWORD}\"}"
+  if ! api_ok; then
+    api_fail "Could not set the kibana_system password"
+    exit 1
+  fi
+  msg_ok "Password of the internal kibana_system user set"
+fi
+
+# Puts back the settings from before this run, so that a refused restart does
+# not leave a new version behind for the next start of the containers.
+restore_config() {
+  if [ -f "$ENV_FILE.bak" ]; then cp -p "$ENV_FILE.bak" "$ENV_FILE"; fi
+  if [ -f "$COMPOSE_FILE.bak" ]; then cp -p "$COMPOSE_FILE.bak" "$COMPOSE_FILE"; fi
+}
+
+# Restarting a node of a running cluster (new version or new certificates):
+# only when the cluster is green, and without the cluster moving shards around
+# while the node is away. Upgrade one node at a time.
+ROLLING="no"
+if [ "$ROLE" = "es" ] && [ "$EXISTING" = "yes" ] && [ "$NODES" -gt 1 ] &&
+  { [ "$OLD_STACK_VERSION" != "$STACK_VERSION" ] || [ "$RENEW_CERTS" = "yes" ]; } &&
+  [ "$(docker inspect -f '{{.State.Running}}' "$NODE_NAME" 2>/dev/null || true)" = "true" ]; then
+  msg_info "Preparing the cluster for the restart of ${NODE_NAME}"
+  api es GET /_cluster/health
+  if api_ok; then
+    if ! grep -q '"status":"green"' "$RESPONSE_FILE" && [ "${ELK_FORCE:-no}" != "yes" ]; then
+      restore_config
+      die "The cluster is not green, so ${NODE_NAME} was left alone. Wait until it is (another node may still be recovering), or set ELK_FORCE=yes"
+    fi
+    api es PUT /_cluster/settings '{"persistent":{"cluster.routing.allocation.enable":"primaries"}}'
+    if ! api_ok; then
+      restore_config
+      api_fail "Could not pause shard allocation; ${NODE_NAME} was left alone"
+      exit 1
+    fi
+    api es POST /_flush
+    ROLLING="yes"
+    msg_ok "Cluster is green; shard allocation paused for the restart"
+  else
+    msg_warn "Elasticsearch on this host does not answer; restarting ${NODE_NAME} without preparation"
+  fi
+fi
+
+if [ "$RENEW_CERTS" = "yes" ]; then
+  msg_info "Restarting with the new certificates (this can take several minutes)"
+  RENEW_CERTS=1 docker compose up -d --force-recreate >>"$LOG_FILE" 2>&1
+  msg_ok "Certificates renewed, containers restarted"
+else
+  msg_info "Starting the containers (this can take several minutes)"
+  quiet docker compose up -d
+  msg_ok "Containers started"
+fi
+
+if [ "$ROLE" != "kibana" ]; then
+  msg_info "Waiting for Elasticsearch"
+  for node in "${ES_NODES[@]}"; do
+    if ! wait_healthy "$node" 600; then
+      die "Elasticsearch node $node did not become healthy. Check: cd $ELK_DIR && docker compose logs $node"
+    fi
+  done
+  if [ "$ROLE" = "es" ]; then
+    msg_ok "Elasticsearch node ${NODE_NAME} is running"
+  else
+    msg_ok "Elasticsearch is healthy (${NODES} node(s))"
+  fi
+fi
+
+if [ "$ROLLING" = "yes" ]; then
+  msg_info "Waiting for ${NODE_NAME} to rejoin the cluster"
+  REJOINED="no"
+  for attempt in $(seq 1 30); do
+    api es PUT /_cluster/settings '{"persistent":{"cluster.routing.allocation.enable":null}}'
+    if api_ok; then
+      REJOINED="yes"
+      break
+    fi
+    sleep 10
+  done
+  if [ "$REJOINED" != "yes" ]; then
+    api_fail "${NODE_NAME} did not rejoin the cluster. Shard allocation is still paused (cluster.routing.allocation.enable)"
+    exit 1
+  fi
+  GREEN="no"
+  for attempt in $(seq 1 30); do
+    api es GET "/_cluster/health?wait_for_status=green&wait_for_nodes=${NODES}&timeout=60s"
+    if api_ok && grep -q '"status":"green"' "$RESPONSE_FILE"; then
+      GREEN="yes"
+      break
+    fi
+    sleep 5
+  done
+  if [ "$GREEN" = "yes" ]; then
+    msg_ok "${NODE_NAME} is back and the cluster is green: the next node can follow"
+  else
+    msg_warn "${NODE_NAME} is back, but the cluster is not green yet. Wait for it before restarting another node"
+  fi
+fi
+
+if [ "$ROLE" != "es" ]; then
+  msg_info "Waiting for Kibana"
+  if ! wait_healthy kibana 600; then
+    die "Kibana did not become ready. Check: cd $ELK_DIR && docker compose logs kibana"
+  fi
+  msg_ok "Kibana is ready"
+fi
+
+# The CA certificate is what browsers and Elastic Agents need to trust.
+if [ "$ROLE" = "all" ]; then
+  docker exec es01 cat config/certs/ca/ca.crt >"$CA_FILE"
+  chmod 644 "$CA_FILE"
+  CERT_EXPIRY="$(docker exec es01 cat config/certs/es01/es01.crt | openssl x509 -noout -enddate | cut -d= -f2)"
+else
+  CERT_EXPIRY="$(openssl x509 -in "$ELK_DIR/certs/${ROLE_CERTS[0]}/${ROLE_CERTS[0]}/${ROLE_CERTS[0]}.crt" -noout -enddate | cut -d= -f2)"
+fi
+CA_EXPIRY="$(openssl x509 -in "$CA_FILE" -noout -enddate | cut -d= -f2)"
+
+# -------------------------------------------------------------------- fleet ----
+
+# Where agents send their data: this host, or every node of the cluster.
+FLEET_OUTPUT_HOSTS="\"https://${ELK_HOST}:${ES_PORT}\""
+if [ "$ROLE" = "kibana" ]; then
+  FLEET_OUTPUT_HOSTS=""
+  for ip in "${ES_HOST_IPS[@]}"; do
+    FLEET_OUTPUT_HOSTS="${FLEET_OUTPUT_HOSTS:+$FLEET_OUTPUT_HOSTS,}\"https://${ip}:${ES_PORT}\""
+  done
+fi
 
 setup_fleet() {
   local fingerprint ca_pem body
@@ -881,7 +1214,7 @@ setup_fleet() {
   # The CA certificate itself goes into the output, so agents trust
   # Elasticsearch without having the CA file installed locally.
   ca_pem="$(awk '{printf "%s\\n", $0}' "$CA_FILE")"
-  body="{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[\"https://${ELK_HOST}:${ES_PORT}\"],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"${fingerprint}\",\"ssl\":{\"certificate_authorities\":[\"${ca_pem}\"]}}"
+  body="{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[${FLEET_OUTPUT_HOSTS}],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"${fingerprint}\",\"ssl\":{\"certificate_authorities\":[\"${ca_pem}\"]}}"
   api kibana PUT /api/fleet/outputs/fleet-default-output "$body"
   if ! api_ok; then
     api kibana POST /api/fleet/outputs "{\"id\":\"fleet-default-output\",${body#\{}"
@@ -931,7 +1264,7 @@ setup_fleet() {
 # A single node cannot hold replica shards, which would leave the cluster
 # yellow as soon as agents send data. These are the standard customization
 # hooks of the Elastic data stream templates; existing ones are left alone.
-if [ "$NODES" = "1" ]; then
+if [ "$NODES" = "1" ] && [ "$ROLE" != "es" ]; then
   REPLICA_DEFAULTS_OK="yes"
   for template in logs@custom metrics@custom traces@custom synthetics@custom; do
     api es GET "/_component_template/${template}"
@@ -949,7 +1282,9 @@ if [ "$NODES" = "1" ]; then
 fi
 
 FLEET_READY="no"
-if [ "$SKIP_FLEET" = "yes" ]; then
+if [ "$ROLE" = "es" ]; then
+  : # Fleet Server belongs to the host with the kibana role
+elif [ "$SKIP_FLEET" = "yes" ]; then
   msg_ok "Fleet Server setup skipped"
 else
   # Every step checks what already exists, so the whole setup can be repeated.
@@ -970,7 +1305,7 @@ fi
 
 # Kibana creates a few internal indices that ask for a replica as well. On a
 # single node, drop the replica from whatever is yellow so the cluster is green.
-if [ "$NODES" = "1" ]; then
+if [ "$NODES" = "1" ] && [ "$ROLE" != "es" ]; then
   api es GET "/_cat/indices?health=yellow&h=index&expand_wildcards=all"
   if api_ok; then
     mapfile -t YELLOW_INDICES <"$RESPONSE_FILE"
@@ -994,8 +1329,16 @@ echo "${GN}  ✅ Elastic Stack ${STACK_VERSION} is running${CL}"
 echo "${GN}═══════════════════════════════════════════════════════════${CL}"
 echo
 echo "  ${BL}Access${CL}"
-echo "    • Kibana:         ${YW}https://${ELK_HOST}:${KIBANA_PORT}${CL}"
-echo "    • Elasticsearch:  ${YW}https://${ELK_HOST}:${ES_PORT}${CL}"
+if [ "$ROLE" != "es" ]; then
+  echo "    • Kibana:         ${YW}https://${ELK_HOST}:${KIBANA_PORT}${CL}"
+fi
+if [ "$ROLE" = "kibana" ]; then
+  for ip in "${ES_HOST_IPS[@]}"; do
+    echo "    • Elasticsearch:  ${YW}https://${ip}:${ES_PORT}${CL}"
+  done
+else
+  echo "    • Elasticsearch:  ${YW}https://${ELK_HOST}:${ES_PORT}${CL}"
+fi
 if [ "$FLEET_READY" = "yes" ]; then
   echo "    • Fleet Server:   ${YW}https://${ELK_HOST}:${FLEET_PORT}${CL}"
 fi
@@ -1016,10 +1359,19 @@ echo
 echo "  ${BL}Good to know${CL}"
 echo "    • The certificates are signed by a private CA, so browsers warn until"
 echo "      you import ${CA_FILE}."
-echo "    • They are valid for: ${SAN_IPS[*]} ${SAN_DNS[*]:-}"
-echo "      Keep this address stable (static IP or DHCP reservation)."
-echo "    • Certificates expire ${CERT_EXPIRY} (CA: ${CA_EXPIRY})."
-echo "      Renew them, or follow an address change, with: --renew-certs"
+if [ "$ROLE" = "all" ]; then
+  echo "    • They are valid for: ${SAN_IPS[*]} ${SAN_DNS[*]:-}"
+  echo "      Keep this address stable (static IP or DHCP reservation)."
+  echo "    • Certificates expire ${CERT_EXPIRY} (CA: ${CA_EXPIRY})."
+  echo "      Renew them, or follow an address change, with: --renew-certs"
+else
+  echo "    • The cluster is configured with fixed addresses: keep the address of"
+  echo "      every host stable (static IP or DHCP reservation)."
+  echo "    • Certificates expire ${CERT_EXPIRY} (CA: ${CA_EXPIRY})."
+  echo "      To replace them, put the new files in ${ELK_DIR}/certs and run: --renew-certs"
+  echo "    • Upgrade one host at a time, Elasticsearch nodes first, Kibana last:"
+  echo "      STACK_VERSION=<version> bash $(basename "$0") --yes"
+fi
 if [ "$FLEET_READY" = "yes" ]; then
   echo "    • Enroll an agent: copy ${CA_FILE} to the machine, then run the command"
   echo "      from Kibana → Fleet → Add agent with --certificate-authorities=<ca.crt> added."
