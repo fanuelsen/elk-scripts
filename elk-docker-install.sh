@@ -1,33 +1,102 @@
 #!/usr/bin/env bash
-
-# Docker + Elasticsearch Stack Installer
-# Works on: Debian, Ubuntu, Linux Mint, Pop!_OS, and other Debian-based distros
+#
+# Docker + Elastic Stack installer (Elasticsearch, Kibana, Fleet Server)
+# Works on Debian, Ubuntu and derivatives (Mint, Pop!_OS, ...), amd64 only.
+# Safe to re-run: an existing installation keeps its passwords and data.
 # License: MIT
+#
+# Usage:   sudo bash elk-docker-install.sh [--yes]
+#
+# Optional environment variables:
+#   STACK_VERSION      Elastic Stack version                  (default: 9.6.0)
+#   ELK_NODES          Elasticsearch nodes, 1 or 3            (default: 3 with >= 8GB RAM, else 1)
+#   ELK_HOST           IP or DNS name clients use to reach it (default: primary IPv4 address)
+#   ELK_DIR            Installation directory                 (default: /opt/elk)
+#   BIND_ADDRESS       Address the ports are published on     (default: 0.0.0.0)
+#   ELK_USERNS_REMAP   auto | yes | no                        (default: auto = only on a fresh Docker install)
+#   ELK_SKIP_FLEET     yes to skip the Fleet Server setup     (default: no)
+#   ELK_ASSUME_YES     yes to skip the confirmation prompt    (same as --yes)
+#   ELASTIC_PASSWORD / KIBANA_PASSWORD   preset passwords for a new installation
 
-# Color codes
-YW=$(echo "\033[33m")
-BL=$(echo "\033[36m")
-RD=$(echo "\033[01;31m")
-BGN=$(echo "\033[4;92m")
-GN=$(echo "\033[1;92m")
-DGN=$(echo "\033[32m")
-CL=$(echo "\033[m")
+set -Eeuo pipefail
 
-# Error handling
-set -e
-trap 'error_handler $LINENO "$BASH_COMMAND"' ERR
+DEFAULT_STACK_VERSION="9.6.0"
 
-function error_handler() {
-  local exit_code="$?"
-  local line_number="$1"
-  local command="$2"
-  local error_message="${RD}[ERROR]${CL} in line ${RD}$line_number${CL}: exit code ${RD}$exit_code${CL}: while executing command ${YW}$command${CL}"
-  echo -e "\n$error_message\n"
+ELK_DIR="${ELK_DIR:-/opt/elk}"
+ENV_FILE="$ELK_DIR/.env"
+COMPOSE_FILE="$ELK_DIR/docker-compose.yml"
+CA_FILE="$ELK_DIR/ca.crt"
+LOG_FILE="${ELK_LOG_FILE:-/var/log/elk-install.log}"
+ASSUME_YES="${ELK_ASSUME_YES:-no}"
+USERNS_MODE="${ELK_USERNS_REMAP:-auto}"
+SKIP_FLEET="${ELK_SKIP_FLEET:-no}"
+
+for arg in "$@"; do
+  case "$arg" in
+  -y | --yes) ASSUME_YES="yes" ;;
+  -h | --help)
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $arg (see --help)" >&2
+    exit 1
+    ;;
+  esac
+done
+
+# ---------------------------------------------------------------- output ----
+
+if [ -t 1 ]; then
+  YW=$'\033[33m' BL=$'\033[36m' RD=$'\033[01;31m' GN=$'\033[1;92m' CL=$'\033[m'
+  IS_TTY="yes"
+else
+  YW="" BL="" RD="" GN="" CL=""
+  IS_TTY="no"
+fi
+
+msg_info() {
+  if [ "$IS_TTY" = "yes" ]; then printf '  %s%s...%s' "$YW" "$1" "$CL"; else printf '  ... %s\n' "$1"; fi
+}
+msg_ok() {
+  if [ "$IS_TTY" = "yes" ]; then printf '\r\033[K'; fi
+  printf '  ✅ %s%s%s\n' "$GN" "$1" "$CL"
+}
+msg_warn() {
+  if [ "$IS_TTY" = "yes" ]; then printf '\r\033[K'; fi
+  printf '  ⚠️  %s%s%s\n' "$YW" "$1" "$CL"
+}
+msg_error() {
+  if [ "$IS_TTY" = "yes" ]; then printf '\r\033[K'; fi
+  printf '  ❌ %s%s%s\n' "$RD" "$1" "$CL" >&2
+}
+die() {
+  msg_error "$1"
   exit 1
 }
 
-function header_info {
-  clear
+TMP_FILES=()
+cleanup() {
+  if [ "${#TMP_FILES[@]}" -gt 0 ]; then rm -f "${TMP_FILES[@]}"; fi
+}
+trap cleanup EXIT
+
+on_error() {
+  local code="$1" line="$2"
+  msg_error "Installation failed (line $line, exit code $code)"
+  if [ -s "$LOG_FILE" ]; then
+    echo -e "\n  Last lines of $LOG_FILE:" >&2
+    tail -n 25 "$LOG_FILE" | sed 's/^/    /' >&2
+  fi
+  exit "$code"
+}
+trap 'on_error $? $LINENO' ERR
+
+# Run a command with its output going to the log file only.
+quiet() { "$@" >>"$LOG_FILE" 2>&1; }
+
+header_info() {
+  if [ "$IS_TTY" = "yes" ]; then clear; fi
   cat <<"EOF"
     ____       __    _                   ________    __ __
    / __ \___  / /_  (_)___ _____        / ____/ /   / //_/
@@ -35,499 +104,575 @@ function header_info {
  / /_/ /  __/ /_/ / / /_/ / / / /_____/ /___/ /___/ /| |
 /_____/\___/_.___/_/\__,_/_/ /_/     /_____/_____/_/ |_|
 
-      DEBIAN-based + DOCKER + ELASTICSEARCH STACK
+      DEBIAN-based + DOCKER + ELASTIC STACK
+
 EOF
 }
 
-function msg_info() {
-  local msg="$1"
-  echo -ne "  ${YW}${msg}${CL}"
-}
+# ---------------------------------------------------------- .env helpers ----
 
-function msg_ok() {
-  local msg="$1"
-  echo -e "\r\033[K  ✅ ${GN}${msg}${CL}"
+env_get() {
+  if [ -f "$ENV_FILE" ]; then sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1; fi
 }
-
-function msg_error() {
-  local msg="$1"
-  echo -e "\r\033[K  ❌ ${RD}${msg}${CL}"
-}
-
-function check_root() {
-  if [[ "$(id -u)" -ne 0 ]]; then
-    clear
-    msg_error "Please run this script as root or with sudo."
-    echo -e "\nUsage: sudo $0\n"
-    exit 1
+env_set() {
+  if grep -q "^$1=" "$ENV_FILE"; then
+    sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"
+  else
+    echo "$1=$2" >>"$ENV_FILE"
   fi
 }
-
-function check_debian_based() {
-  if [ ! -f /etc/os-release ]; then
-    msg_error "Cannot detect OS. /etc/os-release not found."
-    exit 1
-  fi
-
-  source /etc/os-release
-
-  # Check if it's Debian-based (Debian, Ubuntu, Mint, Pop!_OS, etc.)
-  if [[ ! "$ID" =~ ^(debian|ubuntu|linuxmint|pop|elementary|zorin)$ ]] && \
-     [[ ! "$ID_LIKE" =~ (debian|ubuntu) ]]; then
-    msg_error "This script only works on Debian-based distributions."
-    msg_error "Detected OS: $PRETTY_NAME"
-    exit 1
-  fi
-
-  msg_ok "Detected: ${BL}${PRETTY_NAME}${CL}"
+# Ordinary setting: environment variable, then existing .env, then default.
+pick() {
+  local value="${!1:-}"
+  if [ -z "$value" ]; then value="$(env_get "$1")"; fi
+  echo "${value:-$2}"
 }
-
-function arch_check() {
-  if [ "$(dpkg --print-architecture)" != "amd64" ]; then
-    msg_error "This script only supports amd64/x86_64 architecture."
-    echo -e "Detected architecture: $(dpkg --print-architecture)"
-    exit 1
-  fi
+# Secret: an existing .env always wins, so a re-run never changes credentials.
+keep() {
+  local value
+  value="$(env_get "$1")"
+  if [ -z "$value" ]; then value="${!1:-}"; fi
+  echo "${value:-$2}"
 }
+random_string() { openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c "$1"; }
 
-function check_memory() {
-  local total_mem_mb=$(free -m | awk '/^Mem:/{print $2}')
-
-  if [ "$total_mem_mb" -lt 4096 ]; then
-    msg_error "Insufficient RAM: ${total_mem_mb}MB detected"
-    msg_error "Minimum required: 4096MB (4GB)"
-    msg_error "Recommended: 8192MB (8GB) or more for ELK stack"
-    exit 1
-  fi
-
-  msg_ok "RAM: ${BL}${total_mem_mb}MB${CL} (sufficient)"
-}
-
-function check_disk_space() {
-  local available_gb=$(df -BG / | awk 'NR==2 {print $4}' | sed 's/G//')
-
-  if [ "$available_gb" -lt 10 ]; then
-    msg_error "Insufficient disk space: ${available_gb}GB available"
-    msg_error "Minimum required: 10GB free"
-    msg_error "Recommended: 50GB or more"
-    exit 1
-  fi
-
-  msg_ok "Disk space: ${BL}${available_gb}GB${CL} available"
-}
+# ---------------------------------------------------------------- checks ----
 
 header_info
-echo -e "\n"
 
-msg_info "Performing system checks"
-check_root
-arch_check
-check_debian_based
-check_memory
-check_disk_space
-msg_ok "System checks passed"
+if [ "$(id -u)" -ne 0 ]; then
+  die "Please run this script as root: sudo bash $0"
+fi
+: >>"$LOG_FILE"
+chmod 600 "$LOG_FILE"
+echo "===== $(date -Is) elk-docker-install start =====" >>"$LOG_FILE"
 
-# Generate random passwords (16 characters for security)
-ELASTIC_PASSWORD=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-KIBANA_PASSWORD=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-# Generate random 32 hex character encryption key for Kibana
-KIBANA_ENCRYPTION_KEY=$(openssl rand -hex 16)
-
-echo -e "\n${BGN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "${BGN}  Debian-based + Docker + Elasticsearch Stack${CL}"
-echo -e "${BGN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "  🐋 Docker:       ${BL}Latest with userns-remap${CL}"
-echo -e "  🔍 Elasticsearch:${GN}3-node cluster + Kibana${CL}"
-echo -e "  🔧 Fleet Server: ${GN}Automated setup included${CL}"
-echo -e "  ⚙️  Kernel:       ${BL}vm.max_map_count will be configured${CL}"
-echo -e "${BGN}═══════════════════════════════════════════════════════════${CL}\n"
-
-read -p "Do you want to proceed with installation? (y/N): " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-  echo -e "  ${RD}Installation cancelled${CL}\n"
-  exit 0
+if [ "$(dpkg --print-architecture 2>/dev/null)" != "amd64" ]; then
+  die "This script only supports amd64 (detected: $(uname -m))"
 fi
 
-msg_info "Updating system packages"
-if ! apt-get update -qq 2>&1 | grep -v "^Get:" | grep -v "^Hit:" | grep -v "^Ign:" >/dev/null; then
-  msg_ok "System packages updated"
+[ -f /etc/os-release ] || die "Cannot detect OS: /etc/os-release not found"
+# shellcheck disable=SC1091
+source /etc/os-release
+if [[ ! "${ID:-}" =~ ^(debian|ubuntu)$ ]] && [[ ! "${ID_LIKE:-}" =~ (debian|ubuntu) ]]; then
+  die "This script only works on Debian-based distributions (detected: ${PRETTY_NAME:-unknown})"
+fi
+msg_ok "Detected: ${PRETTY_NAME}"
+
+EXISTING="no"
+if [ -f "$ENV_FILE" ]; then EXISTING="yes"; fi
+
+TOTAL_MEM_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
+if [ "$TOTAL_MEM_MB" -lt 3500 ]; then
+  die "Insufficient RAM: ${TOTAL_MEM_MB}MB detected, at least 4GB is required (8GB+ recommended)"
+fi
+msg_ok "RAM: ${TOTAL_MEM_MB}MB"
+
+if [ "$EXISTING" = "no" ]; then
+  AVAIL_GB=$(df -BG --output=avail /var/lib | tail -n 1 | tr -dc '0-9')
+  if [ "$AVAIL_GB" -lt 20 ]; then
+    die "Insufficient disk space: ${AVAIL_GB}GB free under /var/lib, at least 20GB is required (50GB+ recommended)"
+  fi
+  msg_ok "Disk space: ${AVAIL_GB}GB available"
+fi
+
+if [ "$(date +%Y)" -lt 2025 ]; then
+  die "System clock is wrong ($(date)). Fix it first, certificates depend on it: timedatectl set-ntp true"
+fi
+
+# --------------------------------------------------------- configuration ----
+
+if [ "$EXISTING" = "yes" ]; then
+  # Installations made by older versions of this script always had 3 nodes.
+  DEFAULT_NODES="$(env_get ELK_NODES)"
+  DEFAULT_NODES="${DEFAULT_NODES:-3}"
+elif [ "$TOTAL_MEM_MB" -ge 7500 ]; then
+  DEFAULT_NODES="3"
 else
-  msg_error "Failed to update package lists"
-  exit 1
+  DEFAULT_NODES="1"
 fi
+NODES="${ELK_NODES:-$DEFAULT_NODES}"
+case "$NODES" in
+1) ES_NODES=(es01) ;;
+3) ES_NODES=(es01 es02 es03) ;;
+*) die "ELK_NODES must be 1 or 3 (got: $NODES)" ;;
+esac
+if [ "$EXISTING" = "yes" ] && [ "$NODES" != "$DEFAULT_NODES" ]; then
+  die "Existing installation has $DEFAULT_NODES node(s); changing the node count of an existing cluster is not supported"
+fi
+if [ "$NODES" = "3" ] && [ "$TOTAL_MEM_MB" -lt 7500 ]; then
+  msg_warn "3 Elasticsearch nodes with ${TOTAL_MEM_MB}MB RAM will be tight; ELK_NODES=1 is recommended below 8GB"
+fi
+
+if [ "$NODES" = "3" ]; then
+  if [ "$TOTAL_MEM_MB" -ge 15000 ]; then DEFAULT_ES_MEM="2g"; else DEFAULT_ES_MEM="1536m"; fi
+else
+  if [ "$TOTAL_MEM_MB" -ge 7500 ]; then DEFAULT_ES_MEM="4g"; else DEFAULT_ES_MEM="2g"; fi
+fi
+
+HOST_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)"
+if [ -z "$HOST_IP" ]; then HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"; fi
+[ -n "$HOST_IP" ] || die "Could not detect an IPv4 address; set ELK_HOST=<ip-or-name> and run again"
+
+STACK_VERSION="$(pick STACK_VERSION "$DEFAULT_STACK_VERSION")"
+ELK_HOST="$(pick ELK_HOST "$HOST_IP")"
+CLUSTER_NAME="$(pick CLUSTER_NAME "docker-cluster")"
+LICENSE="$(pick LICENSE "basic")"
+BIND_ADDRESS="$(pick BIND_ADDRESS "0.0.0.0")"
+ES_PORT="$(pick ES_PORT "9200")"
+KIBANA_PORT="$(pick KIBANA_PORT "5601")"
+FLEET_PORT="$(pick FLEET_PORT "8220")"
+ES_MEM_LIMIT="$(pick ES_MEM_LIMIT "$DEFAULT_ES_MEM")"
+KIBANA_MEM_LIMIT="$(pick KIBANA_MEM_LIMIT "1536m")"
+FLEET_MEM_LIMIT="$(pick FLEET_MEM_LIMIT "1g")"
+
+case "$BIND_ADDRESS" in
+0.0.0.0 | 127.0.0.1) API_HOST="localhost" ;;
+*) API_HOST="$BIND_ADDRESS" ;;
+esac
+
+echo
+echo "  ${BL}Installation plan${CL}"
+echo "    • Mode:           $([ "$EXISTING" = "yes" ] && echo "update existing installation (credentials and data are kept)" || echo "new installation")"
+echo "    • Elastic Stack:  ${STACK_VERSION}"
+echo "    • Elasticsearch:  ${NODES} node(s), ${ES_MEM_LIMIT} memory limit each"
+echo "    • Kibana:         https://${ELK_HOST}:${KIBANA_PORT}"
+echo "    • Fleet Server:   $([ "$SKIP_FLEET" = "yes" ] && echo "skipped" || echo "https://${ELK_HOST}:${FLEET_PORT}")"
+echo "    • Directory:      ${ELK_DIR}"
+echo
+
+if [ "$ASSUME_YES" != "yes" ]; then
+  REPLY=""
+  if [ -t 0 ]; then
+    read -r -p "  Do you want to proceed? (y/N): " -n 1 REPLY
+  elif [ -r /dev/tty ]; then
+    read -r -p "  Do you want to proceed? (y/N): " -n 1 REPLY </dev/tty
+  else
+    die "No terminal available for the confirmation prompt; run with --yes"
+  fi
+  echo
+  if [[ ! "$REPLY" =~ ^[Yy]$ ]]; then
+    echo "  Installation cancelled"
+    exit 0
+  fi
+fi
+
+# ----------------------------------------------------------------- packages ----
+
+export DEBIAN_FRONTEND=noninteractive
 
 msg_info "Installing prerequisites"
-# Note: apt-transport-https is deprecated and not needed on modern Debian/Ubuntu
-# It's been built into apt since version 1.5
-# software-properties-common is not needed since we add repos manually
-PREREQ_PACKAGES="ca-certificates curl gnupg"
-
-# Install packages one by one to identify any issues
-for pkg in $PREREQ_PACKAGES; do
-  if ! dpkg -l | grep -q "^ii  $pkg "; then
-    if ! apt-get install -qq -y "$pkg" 2>&1 | grep -v "^Selecting" | grep -v "^Preparing" | grep -v "^Unpacking" | grep -v "^Setting up" | grep -v "^Processing" >/dev/null; then
-      : # Package installed successfully
-    else
-      msg_error "Failed to install $pkg"
-      exit 1
-    fi
-  fi
-done
-
+quiet apt-get update
+quiet apt-get install -y ca-certificates curl openssl iproute2
 msg_ok "Prerequisites installed"
 
-# Check if Docker is already installed
-if command -v docker &>/dev/null; then
-  DOCKER_VERSION=$(docker --version | awk '{print $3}' | sed 's/,//')
-  msg_ok "Docker already installed: ${BL}${DOCKER_VERSION}${CL}"
-else
-  msg_info "Installing Docker"
+DOCKER_PREEXISTING="yes"
+if ! command -v docker >/dev/null 2>&1; then
+  DOCKER_PREEXISTING="no"
+  msg_info "Installing Docker (this may take a few minutes)"
 
-  # Detect OS from /etc/os-release
-  source /etc/os-release
-
-  # Determine the base distribution for Docker repo
-  if [[ "$ID" == "ubuntu" ]] || [[ "$ID_LIKE" =~ ubuntu ]]; then
+  if [[ "${ID}" == "ubuntu" ]] || [[ "${ID_LIKE:-}" =~ ubuntu ]]; then
     DOCKER_DISTRO="ubuntu"
-    DOCKER_CODENAME="${VERSION_CODENAME:-$(cat /etc/os-release | grep VERSION_CODENAME | cut -d= -f2)}"
-  elif [[ "$ID" == "debian" ]] || [[ "$ID_LIKE" =~ debian ]]; then
-    DOCKER_DISTRO="debian"
-    DOCKER_CODENAME="${VERSION_CODENAME:-$(cat /etc/os-release | grep VERSION_CODENAME | cut -d= -f2)}"
+    DOCKER_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
   else
-    # Fallback to debian for other Debian-based distros
     DOCKER_DISTRO="debian"
-    DOCKER_CODENAME="${VERSION_CODENAME:-bookworm}"
+    DOCKER_CODENAME="${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}"
+  fi
+  if [ -z "$DOCKER_CODENAME" ] ||
+    ! curl -fsSI "https://download.docker.com/linux/${DOCKER_DISTRO}/dists/${DOCKER_CODENAME}/Release" >/dev/null 2>&1; then
+    die "Docker has no packages for ${DOCKER_DISTRO} '${DOCKER_CODENAME}'. Install Docker manually, then run this script again."
   fi
 
-  # Add Docker's official GPG key
   install -m 0755 -d /etc/apt/keyrings
-  if ! curl -fsSL https://download.docker.com/linux/${DOCKER_DISTRO}/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg 2>/dev/null; then
-    msg_error "Failed to add Docker GPG key"
-    exit 1
-  fi
-  chmod a+r /etc/apt/keyrings/docker.gpg
+  curl -fsSL "https://download.docker.com/linux/${DOCKER_DISTRO}/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${DOCKER_DISTRO} ${DOCKER_CODENAME} stable" \
+    >/etc/apt/sources.list.d/docker.list
 
-  # Add Docker repository
-  echo \
-    "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${DOCKER_DISTRO} \
-    ${DOCKER_CODENAME} stable" | tee /etc/apt/sources.list.d/docker.list >/dev/null
-
-  # Install Docker
-  msg_info "Updating package lists for Docker"
-  if ! apt-get update -qq 2>&1 | grep -v "^Get:" | grep -v "^Hit:" | grep -v "^Ign:" >/dev/null; then
-    msg_ok "Package lists updated"
-  fi
-
-  msg_info "Installing Docker packages (this may take a few minutes)"
-  if apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin 2>&1 | tee /tmp/docker-install.log | grep -q "^Setting up docker-ce"; then
-    msg_ok "Docker installed"
-    rm -f /tmp/docker-install.log
-  else
-    msg_error "Docker installation failed. Check /tmp/docker-install.log for details"
-    exit 1
-  fi
-fi
-
-msg_info "Configuring Docker with userns-remap security"
-# Create dockremap user with specific UID/GID ranges
-if ! id dockremap &>/dev/null; then
-  useradd -r -s /usr/sbin/nologin -u 100000 dockremap
-fi
-
-# Configure subuid and subgid
-if ! grep -q "dockremap:100000:65536" /etc/subuid; then
-  echo "dockremap:100000:65536" >> /etc/subuid
-fi
-if ! grep -q "dockremap:100000:65536" /etc/subgid; then
-  echo "dockremap:100000:65536" >> /etc/subgid
-fi
-
-# Configure Docker daemon with userns-remap
-mkdir -p /etc/docker
-cat > /etc/docker/daemon.json << 'DOCKER_EOF'
+  # Configure the daemon before its first start so no data is created
+  # outside the remapped namespace.
+  if [ "$USERNS_MODE" != "no" ] && [ ! -e /etc/docker/daemon.json ]; then
+    mkdir -p /etc/docker
+    cat >/etc/docker/daemon.json <<'DOCKER_EOF'
 {
-  "userns-remap": "dockremap",
+  "userns-remap": "default",
   "log-driver": "json-file",
   "log-opts": {
     "max-size": "10m",
     "max-file": "3"
-  },
-  "storage-driver": "overlay2"
+  }
 }
 DOCKER_EOF
+  fi
 
-# Restart Docker to apply changes
-systemctl restart docker
-systemctl enable docker >/dev/null 2>&1
-
-msg_ok "Docker configured with userns-remap"
-
-msg_info "Configuring Elasticsearch kernel parameters"
-# Set vm.max_map_count permanently for Elasticsearch
-echo 'vm.max_map_count=262144' >> /etc/sysctl.conf
-echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-elasticsearch.conf
-sysctl -w vm.max_map_count=262144 >/dev/null 2>&1
-msg_ok "Kernel parameters configured (vm.max_map_count=262144)"
-
-msg_info "Creating ELK directory structure"
-mkdir -p /opt/elk
-chown root:root /opt/elk
-chmod 755 /opt/elk
-msg_ok "Created /opt/elk directory"
-
-msg_info "Verifying system time synchronization"
-# Install and configure NTP/timesyncd
-if ! systemctl is-active --quiet systemd-timesyncd; then
-  systemctl enable systemd-timesyncd >/dev/null 2>&1
-  systemctl start systemd-timesyncd >/dev/null 2>&1
+  quiet apt-get update
+  quiet apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  msg_ok "Docker installed"
+else
+  msg_ok "Docker already installed: $(docker --version | awk '{print $3}' | tr -d ',')"
 fi
 
-# Wait for time sync
-timeout=30
-while [ $timeout -gt 0 ]; do
-  if timedatectl status | grep -q "System clock synchronized: yes"; then
-    break
+quiet systemctl enable --now docker
+if ! docker compose version >/dev/null 2>&1; then
+  die "The Docker Compose plugin is missing. Install 'docker-compose-plugin' (or 'docker-compose-v2'), then run this script again."
+fi
+
+# ---------------------------------------------------------- userns-remap ----
+
+if grep -qs '"userns-remap"' /etc/docker/daemon.json; then
+  msg_ok "Docker userns-remap is enabled"
+elif [ "$USERNS_MODE" = "no" ]; then
+  msg_ok "Docker userns-remap not requested"
+elif [ "$USERNS_MODE" = "auto" ] && [ "$DOCKER_PREEXISTING" = "yes" ]; then
+  msg_warn "Docker was already installed: leaving its configuration alone (userns-remap not enabled)"
+elif [ -e /etc/docker/daemon.json ]; then
+  msg_warn "/etc/docker/daemon.json already exists and was not changed; add \"userns-remap\": \"default\" yourself"
+else
+  # ELK_USERNS_REMAP=yes on a host that already had Docker without a daemon.json.
+  mkdir -p /etc/docker
+  echo '{ "userns-remap": "default" }' >/etc/docker/daemon.json
+  quiet systemctl restart docker
+  msg_warn "Docker userns-remap enabled; containers and images created before this are hidden until it is removed"
+fi
+
+# ----------------------------------------------------------------- kernel ----
+
+CURRENT_MAP_COUNT="$(sysctl -n vm.max_map_count)"
+if [ "$CURRENT_MAP_COUNT" -lt 262144 ]; then
+  echo 'vm.max_map_count=262144' >/etc/sysctl.d/99-elasticsearch.conf
+  quiet sysctl -w vm.max_map_count=262144
+  msg_ok "Kernel parameter set: vm.max_map_count=262144"
+else
+  msg_ok "Kernel parameter vm.max_map_count=${CURRENT_MAP_COUNT} is sufficient"
+fi
+
+if command -v timedatectl >/dev/null 2>&1 &&
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" != "yes" ]; then
+  msg_warn "System clock is not NTP-synchronized (now: $(date)); enable it with: timedatectl set-ntp true"
+fi
+
+# ---------------------------------------------------------- configuration ----
+
+msg_info "Writing configuration to ${ELK_DIR}"
+
+ELASTIC_PASSWORD="$(keep ELASTIC_PASSWORD "$(random_string 20)")"
+KIBANA_PASSWORD="$(keep KIBANA_PASSWORD "$(random_string 20)")"
+SAVED_OBJECTS_KEY="$(keep XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY "$(openssl rand -hex 16)")"
+SECURITY_KEY="$(keep XPACK_SECURITY_ENCRYPTIONKEY "$(openssl rand -hex 16)")"
+REPORTING_KEY="$(keep XPACK_REPORTING_ENCRYPTIONKEY "$(openssl rand -hex 16)")"
+FLEET_SERVICE_TOKEN="$(env_get FLEET_SERVICE_TOKEN)"
+COMPOSE_PROFILES_VALUE="$(env_get COMPOSE_PROFILES)"
+
+mkdir -p "$ELK_DIR"
+chmod 755 "$ELK_DIR"
+if [ "$EXISTING" = "yes" ]; then
+  cp -p "$ENV_FILE" "$ENV_FILE.bak"
+  if [ -f "$COMPOSE_FILE" ]; then cp -p "$COMPOSE_FILE" "$COMPOSE_FILE.bak"; fi
+fi
+
+umask 077
+cat >"$ENV_FILE" <<ENV_EOF
+# Generated by elk-docker-install.sh. Re-running the installer keeps these values.
+
+# Password for the 'elastic' superuser
+ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+
+# Password for the internal 'kibana_system' user
+KIBANA_PASSWORD=${KIBANA_PASSWORD}
+
+# Version of the Elastic Stack (change it, then: docker compose pull && docker compose up -d)
+STACK_VERSION=${STACK_VERSION}
+
+# Number of Elasticsearch nodes (do not change on an existing cluster)
+ELK_NODES=${NODES}
+
+# IP address or DNS name that browsers and Elastic Agents use to reach this host
+ELK_HOST=${ELK_HOST}
+
+CLUSTER_NAME=${CLUSTER_NAME}
+
+# 'basic' or 'trial' (30-day trial of the paid features)
+LICENSE=${LICENSE}
+
+# Host address and ports the services are published on.
+# Note: ports published by Docker are NOT filtered by ufw.
+BIND_ADDRESS=${BIND_ADDRESS}
+ES_PORT=${ES_PORT}
+KIBANA_PORT=${KIBANA_PORT}
+FLEET_PORT=${FLEET_PORT}
+
+# Memory limits per container (Elasticsearch uses half of its limit as heap)
+ES_MEM_LIMIT=${ES_MEM_LIMIT}
+KIBANA_MEM_LIMIT=${KIBANA_MEM_LIMIT}
+FLEET_MEM_LIMIT=${FLEET_MEM_LIMIT}
+
+# Kibana encryption keys (32+ characters)
+XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${SAVED_OBJECTS_KEY}
+XPACK_SECURITY_ENCRYPTIONKEY=${SECURITY_KEY}
+XPACK_REPORTING_ENCRYPTIONKEY=${REPORTING_KEY}
+
+# Fleet Server (filled in by the installer; COMPOSE_PROFILES=fleet enables the container)
+FLEET_SERVICE_TOKEN=${FLEET_SERVICE_TOKEN}
+COMPOSE_PROFILES=${COMPOSE_PROFILES_VALUE}
+ENV_EOF
+umask 022
+
+# Names and addresses the TLS certificates are valid for.
+SAN_DNS=()
+SAN_IPS=("$HOST_IP")
+for candidate in "$(hostname -s 2>/dev/null || true)" "$(hostname -f 2>/dev/null || true)" "$ELK_HOST"; do
+  [ -n "$candidate" ] || continue
+  if [[ "$candidate" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    [[ " ${SAN_IPS[*]} " == *" $candidate "* ]] || SAN_IPS+=("$candidate")
+  elif [[ "$candidate" != "localhost" ]] && [[ " ${SAN_DNS[*]:-} " != *" $candidate "* ]]; then
+    SAN_DNS+=("$candidate")
   fi
-  sleep 1
-  timeout=$((timeout - 1))
 done
 
-CURRENT_TIME=$(date +%s)
-EXPECTED_MIN=$(date -d "2024-01-01" +%s)
-if [ $CURRENT_TIME -lt $EXPECTED_MIN ]; then
-  msg_error "System time appears incorrect: $(date)"
-  echo -e "  Please verify system time before continuing."
-  echo -e "  Current time: $(date)"
-  echo -e "  Run: timedatectl set-ntp true"
-  exit 1
-fi
+{
+  echo "instances:"
+  for instance in "${ES_NODES[@]}" kibana fleet-server; do
+    echo "  - name: ${instance}"
+    echo "    dns:"
+    echo "      - ${instance}"
+    echo "      - localhost"
+    for dns in "${SAN_DNS[@]:-}"; do
+      if [ -n "$dns" ]; then echo "      - ${dns}"; fi
+    done
+    echo "    ip:"
+    echo "      - 127.0.0.1"
+    for ip in "${SAN_IPS[@]}"; do
+      echo "      - ${ip}"
+    done
+  done
+} >"$ELK_DIR/instances.yml"
 
-msg_ok "System time synchronized: $(date)"
+es_service() {
+  local name="$1" previous="$2" seeds="" node
+  for node in "${ES_NODES[@]}"; do
+    if [ "$node" != "$name" ]; then seeds="${seeds:+$seeds,}$node"; fi
+  done
 
-msg_info "Deploying Elasticsearch stack configuration"
-# Create docker-compose.yml for Elasticsearch
-cat > /opt/elk/docker-compose.yml << 'COMPOSE_EOF'
+  echo "  ${name}:"
+  echo "    container_name: ${name}"
+  echo "    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}"
+  echo "    restart: unless-stopped"
+  echo "    depends_on:"
+  if [ -z "$previous" ]; then
+    echo "      setup:"
+    echo "        condition: service_completed_successfully"
+  else
+    echo "      - ${previous}"
+  fi
+  echo "    volumes:"
+  echo "      - certs:/usr/share/elasticsearch/config/certs"
+  echo "      - esdata${name#es}:/usr/share/elasticsearch/data"
+  if [ -z "$previous" ]; then
+    echo "    ports:"
+    echo "      - \"\${BIND_ADDRESS}:\${ES_PORT}:9200\""
+  fi
+  echo "    environment:"
+  echo "      - node.name=${name}"
+  echo "      - cluster.name=\${CLUSTER_NAME}"
+  if [ "${#ES_NODES[@]}" -eq 1 ]; then
+    echo "      - discovery.type=single-node"
+  else
+    echo "      - cluster.initial_master_nodes=$(
+      IFS=,
+      echo "${ES_NODES[*]}"
+    )"
+    echo "      - discovery.seed_hosts=${seeds}"
+  fi
+  cat <<EOF
+      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=certs/${name}/${name}.key
+      - xpack.security.http.ssl.certificate=certs/${name}/${name}.crt
+      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.key=certs/${name}/${name}.key
+      - xpack.security.transport.ssl.certificate=certs/${name}/${name}.crt
+      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.license.self_generated.type=\${LICENSE}
+      - xpack.ml.use_auto_machine_memory_percent=true
+    mem_limit: \${ES_MEM_LIMIT}
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+EOF
+}
+
+{
+  cat <<'COMPOSE_EOF'
+# Generated by elk-docker-install.sh. Settings live in .env.
+name: elk
+
 services:
+  # One-shot: creates the CA and the TLS certificates, then exits.
   setup:
     container_name: setup
     image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
     user: "0"
-    command: >
-      bash -c '
-        if [ x${ELASTIC_PASSWORD} == x ]; then
-          echo "Set the ELASTIC_PASSWORD environment variable in the .env file";
-          exit 1;
-        elif [ x${KIBANA_PASSWORD} == x ]; then
-          echo "Set the KIBANA_PASSWORD environment variable in the .env file";
-          exit 1;
-        fi;
-        if [ ! -f config/certs/ca.zip ]; then
-          echo "Creating CA";
-          bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
-          unzip config/certs/ca.zip -d config/certs;
-        fi;
-        if [ ! -f config/certs/certs.zip ]; then
-          echo "Creating certs";
-          echo -ne \
-          "instances:\n"\
-          "  - name: es01\n"\
-          "    dns:\n"\
-          "      - es01\n"\
-          "      - localhost\n"\
-          "    ip:\n"\
-          "      - 127.0.0.1\n"\
-          "  - name: es02\n"\
-          "    dns:\n"\
-          "      - es02\n"\
-          "      - localhost\n"\
-          "    ip:\n"\
-          "      - 127.0.0.1\n"\
-          "  - name: es03\n"\
-          "    dns:\n"\
-          "      - es03\n"\
-          "      - localhost\n"\
-          "    ip:\n"\
-          "      - 127.0.0.1\n"\
-          > config/certs/instances.yml;
-          bin/elasticsearch-certutil cert --silent --pem -out config/certs/certs.zip --in config/certs/instances.yml --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
-          unzip config/certs/certs.zip -d config/certs;
-        fi;
+    volumes:
+      - certs:/usr/share/elasticsearch/config/certs
+      - ./instances.yml:/usr/share/elasticsearch/config/instances.yml:ro
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        if [ ! -f config/certs/ca/ca.crt ]; then
+          echo "Creating CA"
+          bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip
+          unzip -o -q config/certs/ca.zip -d config/certs
+        fi
+        if [ ! -f config/certs/fleet-server/fleet-server.crt ]; then
+          echo "Creating certificates"
+          rm -f config/certs/certs.zip
+          bin/elasticsearch-certutil cert --silent --pem -out config/certs/certs.zip \
+            --in config/instances.yml \
+            --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key
+          unzip -o -q config/certs/certs.zip -d config/certs
+        fi
         echo "Setting file permissions"
-        chown -R root:root config/certs;
-        find . -type d -exec chmod 750 \{\} \;;
-        find . -type f -exec chmod 640 \{\} \;;
-        echo "Waiting for Elasticsearch availability";
-        until curl -s --cacert config/certs/ca/ca.crt https://es01:9200 | grep -q "missing authentication credentials"; do sleep 30; done;
-        echo "Setting kibana_system password";
-        until curl -s -X POST --cacert config/certs/ca/ca.crt -u "elastic:${ELASTIC_PASSWORD}" -H "Content-Type: application/json" https://es01:9200/_security/user/kibana_system/_password -d "{\"password\":\"${KIBANA_PASSWORD}\"}" | grep -q "^{}"; do sleep 10; done;
-        echo "All done!";
-      '
-    healthcheck:
-      test: ["CMD-SHELL", "[ -f config/certs/es01/es01.crt ]"]
-      interval: 1s
-      timeout: 5s
-      retries: 120
+        chown -R root:root config/certs
+        find config/certs -type d -exec chmod 750 {} \;
+        find config/certs -type f -exec chmod 640 {} \;
+        echo "Certificates are ready"
 
-  es01:
-    container_name: es01
-    depends_on:
-      setup:
-        condition: service_healthy
+COMPOSE_EOF
+
+  previous=""
+  for node in "${ES_NODES[@]}"; do
+    es_service "$node" "$previous"
+    previous="$node"
+  done
+
+  cat <<'COMPOSE_EOF'
+  # One-shot: gives the internal kibana_system user its password, then exits.
+  kibana-setup:
+    container_name: kibana-setup
     image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata01:/usr/share/elasticsearch/data
-    ports:
-      - ${ES_PORT}:9200
-    environment:
-      - node.name=es01
-      - cluster.name=${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es02,es03
-      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es01/es01.key
-      - xpack.security.http.ssl.certificate=certs/es01/es01.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es01/es01.key
-      - xpack.security.transport.ssl.certificate=certs/es01/es01.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: ${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  es02:
-    container_name: es02
-    depends_on:
-      - es01
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata02:/usr/share/elasticsearch/data
-    environment:
-      - node.name=es02
-      - cluster.name=${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es01,es03
-      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es02/es02.key
-      - xpack.security.http.ssl.certificate=certs/es02/es02.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es02/es02.key
-      - xpack.security.transport.ssl.certificate=certs/es02/es02.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: ${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  es03:
-    container_name: es03
-    depends_on:
-      - es02
-    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata03:/usr/share/elasticsearch/data
-    environment:
-      - node.name=es03
-      - cluster.name=${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es01,es02
-      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es03/es03.key
-      - xpack.security.http.ssl.certificate=certs/es03/es03.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es03/es03.key
-      - xpack.security.transport.ssl.certificate=certs/es03/es03.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: ${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  kibana:
-    container_name: kibana
     depends_on:
       es01:
         condition: service_healthy
-      es02:
-        condition: service_healthy
-      es03:
-        condition: service_healthy
-    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    volumes:
+      - certs:/usr/share/elasticsearch/config/certs:ro
+    environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - KIBANA_PASSWORD=${KIBANA_PASSWORD}
+    command:
+      - bash
+      - -c
+      - |
+        if [ -z "$$ELASTIC_PASSWORD" ] || [ -z "$$KIBANA_PASSWORD" ]; then
+          echo "Set ELASTIC_PASSWORD and KIBANA_PASSWORD in the .env file"
+          exit 1
+        fi
+        echo "Setting kibana_system password"
+        for attempt in $$(seq 1 60); do
+          if curl -s -X POST --cacert config/certs/ca/ca.crt -u "elastic:$$ELASTIC_PASSWORD" \
+            -H "Content-Type: application/json" \
+            https://es01:9200/_security/user/kibana_system/_password \
+            -d "{\"password\":\"$$KIBANA_PASSWORD\"}" | grep -q "^{}"; then
+            echo "Done"
+            exit 0
+          fi
+          sleep 5
+        done
+        echo "Could not set the kibana_system password"
+        exit 1
+
+COMPOSE_EOF
+
+  echo "  kibana:"
+  echo "    container_name: kibana"
+  echo "    image: docker.elastic.co/kibana/kibana:\${STACK_VERSION}"
+  echo "    restart: unless-stopped"
+  echo "    depends_on:"
+  for node in "${ES_NODES[@]}"; do
+    echo "      ${node}:"
+    echo "        condition: service_healthy"
+  done
+  echo "      kibana-setup:"
+  echo "        condition: service_completed_successfully"
+
+  cat <<'COMPOSE_EOF'
     volumes:
       - certs:/usr/share/kibana/config/certs
       - kibanadata:/usr/share/kibana/data
     ports:
-      - ${KIBANA_PORT}:5601
+      - "${BIND_ADDRESS}:${KIBANA_PORT}:5601"
     environment:
       - SERVERNAME=kibana
+      - SERVER_PUBLICBASEURL=https://${ELK_HOST}:${KIBANA_PORT}
+      - SERVER_SSL_ENABLED=true
+      - SERVER_SSL_CERTIFICATE=config/certs/kibana/kibana.crt
+      - SERVER_SSL_KEY=config/certs/kibana/kibana.key
       - ELASTICSEARCH_HOSTS=https://es01:9200
       - ELASTICSEARCH_USERNAME=kibana_system
       - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
       - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
       - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY}
-    mem_limit: ${MEM_LIMIT}
+      - XPACK_SECURITY_ENCRYPTIONKEY=${XPACK_SECURITY_ENCRYPTIONKEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${XPACK_REPORTING_ENCRYPTIONKEY}
+    mem_limit: ${KIBANA_MEM_LIMIT}
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "curl -s -I http://localhost:5601 | grep -q 'HTTP/1.1 302 Found'",
+          "curl -s -k https://localhost:5601/api/status | grep -q '\"level\":\"available\"'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+  # Started only when COMPOSE_PROFILES=fleet is set in .env (the installer
+  # does that once the service token exists).
+  fleet-server:
+    container_name: fleet-server
+    hostname: fleet-server
+    profiles: ["fleet"]
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
+    restart: unless-stopped
+    depends_on:
+      kibana:
+        condition: service_healthy
+    volumes:
+      - certs:/certs:ro
+    ports:
+      - "${BIND_ADDRESS}:${FLEET_PORT}:8220"
+    environment:
+      - FLEET_ENROLL=1
+      - FLEET_SERVER_ENABLE=1
+      - FLEET_SERVER_POLICY_ID=fleet-server-policy
+      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
+      - FLEET_SERVER_ELASTICSEARCH_CA=/certs/ca/ca.crt
+      - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVICE_TOKEN}
+      - FLEET_SERVER_CERT=/certs/fleet-server/fleet-server.crt
+      - FLEET_SERVER_CERT_KEY=/certs/fleet-server/fleet-server.key
+      - FLEET_URL=https://fleet-server:8220
+      - FLEET_CA=/certs/ca/ca.crt
+    mem_limit: ${FLEET_MEM_LIMIT}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -s --cacert /certs/ca/ca.crt https://localhost:8220/api/status | grep -q HEALTHY",
         ]
       interval: 10s
       timeout: 10s
@@ -535,228 +680,17 @@ services:
 
 volumes:
   certs:
-    driver: local
-  esdata01:
-    driver: local
-  esdata02:
-    driver: local
-  esdata03:
-    driver: local
-  kibanadata:
-    driver: local
 COMPOSE_EOF
+  for node in "${ES_NODES[@]}"; do
+    echo "  esdata${node#es}:"
+  done
+  echo "  kibanadata:"
+} >"$COMPOSE_FILE"
+chmod 644 "$COMPOSE_FILE" "$ELK_DIR/instances.yml"
 
-# Create .env file with randomized passwords
-cat > /opt/elk/.env << ENV_EOF
-# Password for the 'elastic' user (at least 6 characters)
-ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
-
-# Password for the 'kibana_system' user (at least 6 characters)
-KIBANA_PASSWORD=${KIBANA_PASSWORD}
-
-# Version of Elastic products
-STACK_VERSION=9.2.1
-
-# Set the cluster name
-CLUSTER_NAME=docker-cluster
-
-# Set to 'basic' or 'trial' to automatically start the 30-day trial
-LICENSE=basic
-
-# Port to expose Elasticsearch HTTP API to the host
-ES_PORT=9200
-
-# Port to expose Kibana to the host
-KIBANA_PORT=5601
-
-# Increase or decrease based on the available host memory (in bytes)
-# 2GB = 2147483648 bytes (minimum recommended for Elasticsearch)
-MEM_LIMIT=2147483648
-
-# Kibana encryption key for saved objects (32 hex characters)
-XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
-ENV_EOF
-
-# Set proper permissions
-chmod 600 /opt/elk/.env
-chmod 644 /opt/elk/docker-compose.yml
-
-msg_ok "Elasticsearch stack configuration deployed"
-
-msg_info "Creating Fleet Server setup script"
-cat > /opt/elk/setup-fleet.sh << 'FLEET_EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-# ======================================================
-# Fully Automatic Fleet Server Bootstrap for Docker ELK
-# Handles self-signed certs, dynamic STACK_VERSION, mounts existing Docker volume for SSL
-# ======================================================
-
-ES_CONTAINER="es01"
-KIBANA_CONTAINER="kibana"
-ES_URL="https://es01:9200"
-KIBANA_URL="http://kibana:5601"
-CA_PATH="/usr/share/elasticsearch/config/certs/ca/ca.crt"
-ENV_FILE=".env"
-
-# --- Load STACK_VERSION from .env if exists ---
-STACK_VERSION="9.2.0" # default
-if [ -f "$ENV_FILE" ]; then
-    export $(grep -v '^#' "$ENV_FILE" | xargs)
-    STACK_VERSION="${STACK_VERSION:-$STACK_VERSION}"
-fi
-
-echo "🚀 Starting Fleet Server setup (ELK $STACK_VERSION)..."
-
-# --- Wait until Elasticsearch is ready ---
-echo "⏳ Waiting for Elasticsearch to be ready..."
-until docker exec "$ES_CONTAINER" bash -c "curl -s -u elastic:\$ELASTIC_PASSWORD --cacert $CA_PATH $ES_URL >/dev/null 2>&1"; do
-  sleep 5
-done
-echo "✅ Elasticsearch is ready."
-
-# --- Wait until Kibana is ready ---
-echo "⏳ Waiting for Kibana to be ready..."
-until docker exec "$ES_CONTAINER" bash -c "curl -s $KIBANA_URL/api/status | grep -q '\"overall\":{\"level\":\"available\"'"; do
-  sleep 5
-done
-echo "✅ Kibana is ready."
-
-# --- Create Fleet Server service token ---
-echo "🔐 Creating Fleet Server service token..."
-SERVICE_TOKEN_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-  "curl -s -u elastic:\$ELASTIC_PASSWORD --cacert $CA_PATH -X POST '$ES_URL/_security/service/elastic/fleet-server/credential/token'")
-SERVICE_TOKEN=$(echo "$SERVICE_TOKEN_JSON" | grep -oP '"value"\s*:\s*"\K[^"]+')
-echo "✅ Service token created."
-
-# --- Check if Fleet Server policy exists ---
-echo "🔍 Checking for existing Fleet Server policy..."
-POLICY_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-  "curl -s -u elastic:\$ELASTIC_PASSWORD -X GET '$KIBANA_URL/api/fleet/agent_policies' -H 'kbn-xsrf: true'")
-POLICY_EXISTS=$(echo "$POLICY_JSON" | grep -o '"id":"fleet-server-policy"' || true)
-
-if [ -z "$POLICY_EXISTS" ]; then
-  echo "⚙️  Creating Fleet Server agent policy..."
-  docker exec "$ES_CONTAINER" bash -c \
-    "curl -s -u elastic:\$ELASTIC_PASSWORD -X POST '$KIBANA_URL/api/fleet/agent_policies' \
-     -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-     -d '{\"id\":\"fleet-server-policy\",\"name\":\"Fleet Server policy\",\"namespace\":\"default\",\"has_fleet_server\":true}'" >/dev/null
-  echo "✅ Fleet Server policy created."
-else
-  echo "✅ Fleet Server policy already exists."
-fi
-
-# --- Create Fleet enrollment token ---
-echo "🎟️ Creating Fleet enrollment token..."
-ENROLLMENT_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-  "curl -s -u elastic:\$ELASTIC_PASSWORD -X POST '$KIBANA_URL/api/fleet/enrollment_api_keys' \
-   -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-   -d '{\"policy_id\":\"fleet-server-policy\"}'")
-ENROLLMENT_TOKEN=$(echo "$ENROLLMENT_JSON" | grep -oP '\"api_key\"\s*:\s*\"\K[^\"]+')
-echo "✅ Enrollment token created."
-
-# --- Start Fleet Server container ---
-echo "📥 Pulling Fleet Server image..."
-docker pull docker.elastic.co/elastic-agent/elastic-agent:"$STACK_VERSION"
-
-echo "🚀 Starting Fleet Server container..."
-docker run -d --name fleet-server \
-  --net $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' "$ES_CONTAINER") \
-  -v elk_certs:/usr/share/elasticsearch/config/certs:ro \
-  -e FLEET_SERVER_ENABLE=1 \
-  -e FLEET_SERVER_ELASTICSEARCH_HOST="$ES_URL" \
-  -e FLEET_SERVER_SERVICE_TOKEN="$SERVICE_TOKEN" \
-  -e FLEET_SERVER_ELASTICSEARCH_CA="$CA_PATH" \
-  -e FLEET_ENROLL=1 \
-  -e FLEET_ENROLLMENT_TOKEN="$ENROLLMENT_TOKEN" \
-  -e FLEET_URL=https://fleet-server:8220 \
-  -p 8220:8220 \
-  docker.elastic.co/elastic-agent/elastic-agent:"$STACK_VERSION"
-
-echo "✅ Fleet Server container started."
-echo "⏳ Waiting for Fleet Server to be healthy..."
-while ! curl -s -k https://localhost:8220/api/status 2>/dev/null | grep -q '"status":"HEALTHY"'; do
-  echo "   Fleet Server not ready yet, waiting..."
-  sleep 5
-done
-echo "✅ Fleet Server is healthy!"
-
-# --- Add Fleet Server to docker-compose.yml ---
-echo "📝 Adding Fleet Server to docker-compose.yml..."
-
-# Create fleet-server service definition in a temp file
-cat > /tmp/fleet-service.yml << 'FLEET_SERVICE_EOF'
-
-  fleet-server:
-    container_name: fleet-server
-    depends_on:
-      es01:
-        condition: service_healthy
-      kibana:
-        condition: service_healthy
-    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs:ro
-    ports:
-      - 8220:8220
-    environment:
-      - FLEET_SERVER_ENABLE=1
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
-      - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVICE_TOKEN}
-      - FLEET_SERVER_ELASTICSEARCH_CA=/usr/share/elasticsearch/config/certs/ca/ca.crt
-      - FLEET_ENROLL=1
-      - FLEET_ENROLLMENT_TOKEN=${FLEET_ENROLLMENT_TOKEN}
-      - FLEET_URL=https://fleet-server:8220
-    mem_limit: ${MEM_LIMIT}
-    restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s -k https://localhost:8220/api/status | grep -q '\"status\":\"HEALTHY\"'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-FLEET_SERVICE_EOF
-
-# Insert the fleet-server service before the volumes section
-awk '/^volumes:/ {system("cat /tmp/fleet-service.yml")} {print}' docker-compose.yml > /tmp/docker-compose-new.yml
-mv /tmp/docker-compose-new.yml docker-compose.yml
-rm /tmp/fleet-service.yml
-
-
-# --- Save tokens to .env file ---
-echo "💾 Saving Fleet tokens to .env file..."
-cat >> .env << ENV_FLEET_EOF
-
-# Fleet Server tokens (auto-generated during setup)
-FLEET_SERVICE_TOKEN=${SERVICE_TOKEN}
-FLEET_ENROLLMENT_TOKEN=${ENROLLMENT_TOKEN}
-ENV_FLEET_EOF
-
-# --- Stop manual container and start via docker compose ---
-echo "🔄 Transitioning Fleet Server to docker compose management..."
-docker stop fleet-server >/dev/null 2>&1 || true
-docker rm fleet-server >/dev/null 2>&1 || true
-docker compose up -d fleet-server
-
-echo ""
-echo "✅ Fleet Server successfully added to ELK stack!"
-echo "   - Fleet Server is now managed by docker compose"
-echo "   - Service will persist across docker compose restarts"
-echo "   - Access Fleet at: http://localhost:5601/app/fleet"
-FLEET_EOF
-
-chmod +x /opt/elk/setup-fleet.sh
-
-msg_ok "Fleet Server setup script created"
-
-msg_info "Creating systemd service for ELK stack"
-cat > /etc/systemd/system/elk-stack.service << 'SYSTEMD_ELK_EOF'
+cat >/etc/systemd/system/elk-stack.service <<SYSTEMD_EOF
 [Unit]
-Description=Elasticsearch Stack
+Description=Elastic Stack (Docker Compose)
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
@@ -764,291 +698,213 @@ Requires=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=/opt/elk
+WorkingDirectory=${ELK_DIR}
 ExecStart=/usr/bin/docker compose up -d
-ExecStop=/usr/bin/docker compose down
-ExecReload=/usr/bin/docker compose restart
+ExecStop=/usr/bin/docker compose stop
+ExecReload=/usr/bin/docker compose up -d
+TimeoutStartSec=1800
 
 [Install]
 WantedBy=multi-user.target
-SYSTEMD_ELK_EOF
+SYSTEMD_EOF
+quiet systemctl daemon-reload
+quiet systemctl enable elk-stack.service
 
-systemctl daemon-reload
-systemctl enable elk-stack.service >/dev/null 2>&1
+msg_ok "Configuration written to ${ELK_DIR}"
 
-msg_ok "Systemd service created and enabled"
+# ------------------------------------------------------------------ start ----
 
-echo -e "\n${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "${GN}  Starting ELK Stack Deployment${CL}"
-echo -e "${GN}═══════════════════════════════════════════════════════════${CL}\n"
+cd "$ELK_DIR"
 
-START_NOW="yes"
-FLEET_READY="no"
+msg_info "Pulling Elastic Stack ${STACK_VERSION} images (this can take several minutes)"
+quiet docker compose --profile fleet pull -q
+msg_ok "Images pulled"
 
-cd /opt/elk
+msg_info "Starting Elasticsearch and Kibana (this can take several minutes)"
+quiet docker compose up -d
+msg_ok "Containers started"
 
-msg_info "Starting ELK stack (Elasticsearch + Kibana)"
-  docker compose up -d
-  msg_ok "ELK stack containers started"
-
-  echo -e "\n  ${BL}Waiting for Elasticsearch cluster to be healthy...${CL}"
-  echo -e "  ${YW}This may take 2-3 minutes${CL}\n"
-
-  TIMEOUT=300
-  ELAPSED=0
-  while [ $ELAPSED -lt $TIMEOUT ]; do
-    if docker exec es01 curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 2>/dev/null | grep -q "missing authentication credentials"; then
-      msg_ok "Elasticsearch cluster is healthy"
-      break
-    fi
-    echo -ne "  ⏳ Waiting... ${ELAPSED}s / ${TIMEOUT}s\r"
+wait_healthy() {
+  local container="$1" timeout="$2" elapsed=0 status
+  while [ "$elapsed" -lt "$timeout" ]; do
+    status="$(docker inspect -f '{{.State.Health.Status}}' "$container" 2>/dev/null || echo "missing")"
+    if [ "$status" = "healthy" ]; then return 0; fi
     sleep 5
-    ELAPSED=$((ELAPSED + 5))
+    elapsed=$((elapsed + 5))
   done
+  return 1
+}
 
-  if [ $ELAPSED -ge $TIMEOUT ]; then
-    echo -e "\n"
-    msg_error "Elasticsearch did not become healthy in time"
-    echo -e "  Check logs: ${YW}cd /opt/elk && docker compose logs es01${CL}\n"
-    exit 1
+msg_info "Waiting for Elasticsearch"
+for node in "${ES_NODES[@]}"; do
+  if ! wait_healthy "$node" 600; then
+    die "Elasticsearch node $node did not become healthy. Check: cd $ELK_DIR && docker compose logs $node"
   fi
+done
+msg_ok "Elasticsearch is healthy (${NODES} node(s))"
 
-  echo -e "\n  ${BL}Waiting for Kibana to be ready...${CL}"
-  echo -e "  ${YW}This may take 1-2 minutes${CL}\n"
+msg_info "Waiting for Kibana"
+if ! wait_healthy kibana 600; then
+  die "Kibana did not become ready. Check: cd $ELK_DIR && docker compose logs kibana"
+fi
+msg_ok "Kibana is ready"
 
-  TIMEOUT=180
-  ELAPSED=0
-  while [ $ELAPSED -lt $TIMEOUT ]; do
-    if docker exec es01 curl -s http://kibana:5601/api/status 2>/dev/null | grep -q '"level":"available"'; then
-      msg_ok "Kibana is ready"
-      break
-    fi
-    echo -ne "  ⏳ Waiting... ${ELAPSED}s / ${TIMEOUT}s\r"
-    sleep 5
-    ELAPSED=$((ELAPSED + 5))
-  done
+# The CA certificate is what browsers and Elastic Agents need to trust.
+docker exec es01 cat config/certs/ca/ca.crt >"$CA_FILE"
+chmod 644 "$CA_FILE"
 
-  if [ $ELAPSED -ge $TIMEOUT ]; then
-    echo -e "\n"
-    msg_error "Kibana did not become ready in time"
-    echo -e "  Check logs: ${YW}cd /opt/elk && docker compose logs kibana${CL}\n"
-    exit 1
+# -------------------------------------------------------------------- fleet ----
+
+RESPONSE_FILE="$(mktemp)"
+AUTH_FILE="$(mktemp)"
+TMP_FILES+=("$RESPONSE_FILE" "$AUTH_FILE")
+chmod 600 "$RESPONSE_FILE" "$AUTH_FILE"
+printf 'user = "elastic:%s"\n' "$ELASTIC_PASSWORD" >"$AUTH_FILE"
+
+# api <es|kibana> <METHOD> <path> [json-body]  ->  sets HTTP_CODE, body in $RESPONSE_FILE
+api() {
+  local port="$ES_PORT" args
+  if [ "$1" = "kibana" ]; then port="$KIBANA_PORT"; fi
+  args=(-s --max-time 300 --cacert "$CA_FILE" -K "$AUTH_FILE" -X "$2"
+    -H 'kbn-xsrf: true' -H 'Content-Type: application/json'
+    -o "$RESPONSE_FILE" -w '%{http_code}')
+  if [ -n "${4:-}" ]; then args+=(-d "$4"); fi
+  : >"$RESPONSE_FILE"
+  HTTP_CODE="$(curl "${args[@]}" "https://${API_HOST}:${port}$3" 2>>"$LOG_FILE")" || HTTP_CODE="000"
+  echo "api $1 $2 $3 -> $HTTP_CODE" >>"$LOG_FILE"
+}
+api_ok() { [[ "$HTTP_CODE" =~ ^2 ]]; }
+api_fail() {
+  msg_error "$1 (HTTP $HTTP_CODE)"
+  head -c 600 "$RESPONSE_FILE" | sed 's/^/    /' >&2
+  echo >&2
+}
+
+setup_fleet() {
+  local fingerprint body
+
+  msg_info "Initializing Fleet in Kibana"
+  api kibana POST /api/fleet/setup
+  if ! api_ok; then
+    api_fail "Fleet setup failed"
+    return 1
   fi
+  msg_ok "Fleet initialized"
 
-  # Set up Fleet Server automatically
-  echo -e "\n${BL}═══════════════════════════════════════════════════════════${CL}"
-  echo -e "${BL}  Setting up Fleet Server${CL}"
-  echo -e "${BL}═══════════════════════════════════════════════════════════${CL}\n"
-
-  # Load environment variables
-  source .env
-
-  ES_CONTAINER="es01"
-  ES_URL="https://es01:9200"
-  KIBANA_URL="http://kibana:5601"
-  CA_PATH="/usr/share/elasticsearch/config/certs/ca/ca.crt"
-
-  msg_info "Creating Fleet Server service token"
-  SERVICE_TOKEN_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-    "curl -s -u elastic:\$ELASTIC_PASSWORD --cacert $CA_PATH -X POST '$ES_URL/_security/service/elastic/fleet-server/credential/token'")
-  SERVICE_TOKEN=$(echo "$SERVICE_TOKEN_JSON" | grep -oP '"value"\s*:\s*"\K[^"]+')
-
-  if [ -z "$SERVICE_TOKEN" ]; then
-    msg_error "Failed to create Fleet Server service token"
-    exit 1
-  fi
-  msg_ok "Fleet Server service token created"
-
-  msg_info "Checking for Fleet Server policy"
-  POLICY_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-    "curl -s -u elastic:\$ELASTIC_PASSWORD -X GET '$KIBANA_URL/api/fleet/agent_policies' -H 'kbn-xsrf: true'")
-  POLICY_EXISTS=$(echo "$POLICY_JSON" | grep -o '"id":"fleet-server-policy"' || true)
-
-  if [ -z "$POLICY_EXISTS" ]; then
-    msg_info "Creating Fleet Server agent policy"
-    docker exec "$ES_CONTAINER" bash -c \
-      "curl -s -u elastic:\$ELASTIC_PASSWORD -X POST '$KIBANA_URL/api/fleet/agent_policies' \
-       -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-       -d '{\"id\":\"fleet-server-policy\",\"name\":\"Fleet Server policy\",\"namespace\":\"default\",\"has_fleet_server\":true}'" >/dev/null
-    msg_ok "Fleet Server policy created"
+  # Tell agents where Fleet Server and Elasticsearch are, and which CA to trust.
+  msg_info "Configuring Fleet hosts"
+  body="{\"name\":\"Fleet Server\",\"host_urls\":[\"https://${ELK_HOST}:${FLEET_PORT}\"],\"is_default\":true}"
+  api kibana GET /api/fleet/fleet_server_hosts/elk-fleet-server
+  if api_ok; then
+    api kibana PUT /api/fleet/fleet_server_hosts/elk-fleet-server "$body"
   else
+    api kibana POST /api/fleet/fleet_server_hosts "{\"id\":\"elk-fleet-server\",${body#\{}"
+  fi
+  if ! api_ok; then
+    api_fail "Could not set the Fleet Server host"
+    return 1
+  fi
+
+  fingerprint="$(openssl x509 -in "$CA_FILE" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')"
+  body="{\"name\":\"default\",\"type\":\"elasticsearch\",\"hosts\":[\"https://${ELK_HOST}:${ES_PORT}\"],\"is_default\":true,\"is_default_monitoring\":true,\"ca_trusted_fingerprint\":\"${fingerprint}\"}"
+  api kibana PUT /api/fleet/outputs/fleet-default-output "$body"
+  if ! api_ok; then
+    api kibana POST /api/fleet/outputs "{\"id\":\"fleet-default-output\",${body#\{}"
+  fi
+  if ! api_ok; then
+    api_fail "Could not set the Fleet output"
+    return 1
+  fi
+  msg_ok "Fleet hosts configured (https://${ELK_HOST}:${FLEET_PORT})"
+
+  api kibana GET /api/fleet/agent_policies/fleet-server-policy
+  if api_ok; then
     msg_ok "Fleet Server policy already exists"
-  fi
-
-  msg_info "Creating Fleet enrollment token"
-  ENROLLMENT_JSON=$(docker exec "$ES_CONTAINER" bash -c \
-    "curl -s -u elastic:\$ELASTIC_PASSWORD -X POST '$KIBANA_URL/api/fleet/enrollment_api_keys' \
-     -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
-     -d '{\"policy_id\":\"fleet-server-policy\"}'")
-  ENROLLMENT_TOKEN=$(echo "$ENROLLMENT_JSON" | grep -oP '\"api_key\"\s*:\s*\"\K[^\"]+')
-
-  if [ -z "$ENROLLMENT_TOKEN" ]; then
-    msg_error "Failed to create Fleet enrollment token"
-    exit 1
-  fi
-  msg_ok "Fleet enrollment token created"
-
-  msg_info "Pulling Fleet Server image"
-  docker pull docker.elastic.co/elastic-agent/elastic-agent:"$STACK_VERSION" >/dev/null 2>&1
-  msg_ok "Fleet Server image pulled"
-
-  msg_info "Starting Fleet Server container"
-  NETWORK_ID=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' "$ES_CONTAINER")
-  docker run -d --name fleet-server \
-    --net "$NETWORK_ID" \
-    -v elk_certs:/usr/share/elasticsearch/config/certs:ro \
-    -e FLEET_SERVER_ENABLE=1 \
-    -e FLEET_SERVER_ELASTICSEARCH_HOST="$ES_URL" \
-    -e FLEET_SERVER_SERVICE_TOKEN="$SERVICE_TOKEN" \
-    -e FLEET_SERVER_ELASTICSEARCH_CA="$CA_PATH" \
-    -e FLEET_ENROLL=1 \
-    -e FLEET_ENROLLMENT_TOKEN="$ENROLLMENT_TOKEN" \
-    -e FLEET_URL=https://fleet-server:8220 \
-    -p 8220:8220 \
-    docker.elastic.co/elastic-agent/elastic-agent:"$STACK_VERSION" >/dev/null 2>&1
-  msg_ok "Fleet Server container started"
-
-  echo -e "\n  ${BL}Waiting for Fleet Server to be healthy...${CL}"
-  echo -e "  ${YW}This may take 1-2 minutes${CL}\n"
-
-  TIMEOUT=180
-  ELAPSED=0
-  while [ $ELAPSED -lt $TIMEOUT ]; do
-    if curl -s -k https://localhost:8220/api/status 2>/dev/null | grep -q '"status":"HEALTHY"'; then
-      msg_ok "Fleet Server is healthy"
-      FLEET_READY="yes"
-      break
+  else
+    msg_info "Creating Fleet Server policy"
+    api kibana POST "/api/fleet/agent_policies?sys_monitoring=true" \
+      '{"id":"fleet-server-policy","name":"Fleet Server Policy","namespace":"default","has_fleet_server":true}'
+    if ! api_ok; then
+      api_fail "Could not create the Fleet Server policy"
+      return 1
     fi
-    echo -ne "  ⏳ Waiting... ${ELAPSED}s / ${TIMEOUT}s\r"
-    sleep 5
-    ELAPSED=$((ELAPSED + 5))
-  done
-
-  if [ "$FLEET_READY" != "yes" ]; then
-    echo -e "\n"
-    msg_error "Fleet Server did not become healthy in time"
-    echo -e "  Check logs: ${YW}docker logs fleet-server${CL}\n"
+    msg_ok "Fleet Server policy created"
   fi
 
-  # Add Fleet Server to docker-compose.yml
-  if [ "$FLEET_READY" == "yes" ]; then
-    msg_info "Adding Fleet Server to docker-compose.yml"
-
-    # Check if fleet-server already exists in compose file
-    if ! grep -q "fleet-server:" docker-compose.yml; then
-      # Create fleet-server service definition in a temporary file
-      cat > /tmp/fleet-service.yml << 'FLEET_SERVICE_EOF'
-  fleet-server:
-    container_name: fleet-server
-    depends_on:
-      es01:
-        condition: service_healthy
-      kibana:
-        condition: service_healthy
-    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs:ro
-    ports:
-      - 8220:8220
-    environment:
-      - FLEET_SERVER_ENABLE=1
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
-      - FLEET_SERVER_SERVICE_TOKEN=${FLEET_SERVICE_TOKEN}
-      - FLEET_SERVER_ELASTICSEARCH_CA=/usr/share/elasticsearch/config/certs/ca/ca.crt
-      - FLEET_ENROLL=1
-      - FLEET_ENROLLMENT_TOKEN=${FLEET_ENROLLMENT_TOKEN}
-      - FLEET_URL=https://fleet-server:8220
-    mem_limit: ${MEM_LIMIT}
-    restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -s -k https://localhost:8220/api/status | grep -q '\"status\":\"HEALTHY\"'",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-FLEET_SERVICE_EOF
-
-      # Insert the fleet-server service before the volumes section
-      awk '/^volumes:/ {system("cat /tmp/fleet-service.yml")} {print}' docker-compose.yml > /tmp/docker-compose-new.yml
-      mv /tmp/docker-compose-new.yml docker-compose.yml
-      rm /tmp/fleet-service.yml
+  if [ -z "$FLEET_SERVICE_TOKEN" ]; then
+    msg_info "Creating Fleet Server service token"
+    api es POST "/_security/service/elastic/fleet-server/credential/token/elk-installer-$(date +%s)"
+    FLEET_SERVICE_TOKEN="$(sed -n 's/.*"value" *: *"\([^"]*\)".*/\1/p' "$RESPONSE_FILE")"
+    if ! api_ok || [ -z "$FLEET_SERVICE_TOKEN" ]; then
+      api_fail "Could not create the service token"
+      return 1
     fi
-
-    # Save tokens to .env file
-    cat >> .env << ENV_FLEET_EOF
-
-# Fleet Server tokens (auto-generated during setup)
-FLEET_SERVICE_TOKEN=${SERVICE_TOKEN}
-FLEET_ENROLLMENT_TOKEN=${ENROLLMENT_TOKEN}
-ENV_FLEET_EOF
-
-    msg_ok "Fleet Server added to docker-compose.yml"
-
-    # Stop manual container and start via docker compose
-    msg_info "Transitioning Fleet Server to docker compose management"
-    docker stop fleet-server 2>/dev/null
-    sleep 2
-    docker rm fleet-server 2>/dev/null
-    sleep 1
-    docker compose up -d fleet-server
-    msg_ok "Fleet Server now managed by docker compose"
+    env_set FLEET_SERVICE_TOKEN "$FLEET_SERVICE_TOKEN"
+    msg_ok "Service token created"
   fi
+  env_set COMPOSE_PROFILES fleet
 
-# Get IP address
-IP_ADDRESS=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v '127.0.0.1' | head -n1)
+  msg_info "Starting Fleet Server"
+  quiet docker compose up -d
+  if ! wait_healthy fleet-server 300; then
+    msg_error "Fleet Server did not become healthy. Check: cd $ELK_DIR && docker compose logs fleet-server"
+    return 1
+  fi
+  msg_ok "Fleet Server is healthy"
+}
 
-echo -e "\n${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "${GN}  ✅ Elasticsearch Stack Installation Complete!${CL}"
-echo -e "${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "  🐋 Docker:       ${GN}Installed with userns-remap${CL}"
-echo -e "  🔍 Elasticsearch: ${GN}3-node cluster${CL}"
-echo -e "  📊 Kibana:       ${GN}Installed${CL}"
-if [ "$FLEET_READY" == "yes" ]; then
-  echo -e "  🚀 Fleet Server: ${GN}Installed and running${CL}"
-fi
-if [ "$START_NOW" == "yes" ]; then
-  echo -e "  ▶️  Status:       ${GN}Running${CL}"
+FLEET_READY="no"
+if [ "$SKIP_FLEET" = "yes" ]; then
+  msg_ok "Fleet Server setup skipped"
+elif setup_fleet; then
+  FLEET_READY="yes"
 else
-  echo -e "  ⏸️  Status:       ${YW}Not started${CL}"
+  msg_warn "Fleet Server is not set up; Elasticsearch and Kibana are running. Re-run this script to try again."
 fi
-echo -e "${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "\n  ${BL}Elasticsearch Credentials:${CL}"
-echo -e "    • Elastic user: ${GN}elastic${CL}"
-echo -e "    • Elastic pass: ${GN}${ELASTIC_PASSWORD}${CL}"
-echo -e "    • Kibana user:  ${GN}kibana_system${CL}"
-echo -e "    • Kibana pass:  ${GN}${KIBANA_PASSWORD}${CL}"
-echo -e "\n  ${BL}Access URLs:${CL}"
-echo -e "    • Elasticsearch: ${YW}https://${IP_ADDRESS}:9200${CL}"
-echo -e "    • Kibana:        ${YW}http://${IP_ADDRESS}:5601${CL}"
-if [ "$FLEET_READY" == "yes" ]; then
-  echo -e "    • Fleet Server:  ${YW}https://${IP_ADDRESS}:8220${CL}"
+
+# Mark the systemd unit as started so "systemctl stop elk-stack" works right away.
+quiet systemctl start elk-stack.service
+
+# ------------------------------------------------------------------ summary ----
+
+echo
+echo "${GN}═══════════════════════════════════════════════════════════${CL}"
+echo "${GN}  ✅ Elastic Stack ${STACK_VERSION} is running${CL}"
+echo "${GN}═══════════════════════════════════════════════════════════${CL}"
+echo
+echo "  ${BL}Access${CL}"
+echo "    • Kibana:         ${YW}https://${ELK_HOST}:${KIBANA_PORT}${CL}"
+echo "    • Elasticsearch:  ${YW}https://${ELK_HOST}:${ES_PORT}${CL}"
+if [ "$FLEET_READY" = "yes" ]; then
+  echo "    • Fleet Server:   ${YW}https://${ELK_HOST}:${FLEET_PORT}${CL}"
 fi
-echo -e "    • Configuration: ${YW}/opt/elk/${CL}"
-echo -e "    • Credentials:   ${YW}/opt/elk/.env${CL}"
-echo -e "\n  ${BL}Management Commands:${CL}"
-if [ "$START_NOW" != "yes" ]; then
-  echo -e "    • Start stack:    ${YW}sudo systemctl start elk-stack${CL}"
+echo "    • Username:       ${GN}elastic${CL}"
+echo "    • Password:       ${GN}${ELASTIC_PASSWORD}${CL}"
+echo
+echo "  ${BL}Files${CL}"
+echo "    • Settings and credentials:  ${ENV_FILE}"
+echo "    • CA certificate:            ${CA_FILE}"
+echo "    • Install log:               ${LOG_FILE}"
+echo
+echo "  ${BL}Management${CL}"
+echo "    • Status:   cd ${ELK_DIR} && docker compose ps"
+echo "    • Logs:     cd ${ELK_DIR} && docker compose logs -f"
+echo "    • Stop:     systemctl stop elk-stack"
+echo "    • Start:    systemctl start elk-stack"
+echo
+echo "  ${BL}Good to know${CL}"
+echo "    • The certificates are signed by a private CA, so browsers warn until"
+echo "      you import ${CA_FILE}."
+echo "    • They are valid for: ${SAN_IPS[*]} ${SAN_DNS[*]:-}"
+echo "      Keep this address stable (static IP or DHCP reservation)."
+if [ "$FLEET_READY" = "yes" ]; then
+  echo "    • Enroll an agent: copy ${CA_FILE} to the machine, then run the command"
+  echo "      from Kibana → Fleet → Add agent with --certificate-authorities=<ca.crt> added."
 fi
-echo -e "    • Stop stack:     ${YW}sudo systemctl stop elk-stack${CL}"
-echo -e "    • Restart stack:  ${YW}sudo systemctl restart elk-stack${CL}"
-echo -e "    • Status:         ${YW}cd /opt/elk && docker compose ps${CL}"
-echo -e "    • View logs:      ${YW}cd /opt/elk && docker compose logs -f${CL}"
-if [ "$FLEET_READY" != "yes" ] && [ -f "/opt/elk/setup-fleet.sh" ]; then
-  echo -e "    • Setup Fleet:    ${YW}cd /opt/elk && ./setup-fleet.sh${CL}"
+echo "    • Docker-published ports bypass ufw. To restrict access, set BIND_ADDRESS"
+echo "      in ${ENV_FILE} or filter in the DOCKER-USER iptables chain."
+echo
+
+if [ "$SKIP_FLEET" != "yes" ] && [ "$FLEET_READY" != "yes" ]; then
+  exit 2
 fi
-echo -e "\n  ${BL}System Configuration:${CL}"
-echo -e "    • Kernel: vm.max_map_count=262144 (configured)"
-echo -e "    • Docker: userns-remap security enabled"
-echo -e "    • Auto-start: ELK stack enabled on boot"
-echo -e "    • Time sync: systemd-timesyncd active"
-echo -e "\n  ${RD}⚠️  IMPORTANT:${CL}"
-echo -e "    • Save all passwords securely!"
-echo -e "    • Configure firewall for ports 9200 (Elastic), 5601 (Kibana) or setup a reverse proxy."
-if [ "$FLEET_READY" == "yes" ]; then
-  echo -e "    • Configure firewall for port 8220 (Fleet)"
-fi
-echo -e ""

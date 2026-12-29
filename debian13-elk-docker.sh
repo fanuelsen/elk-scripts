@@ -1,13 +1,92 @@
 #!/usr/bin/env bash
-
-# Minimal Debian 13 Server with Docker + Elasticsearch Stack
-# Based on community-scripts but optimized for ELK stack deployment
+#
+# Proxmox VE: create a Debian 13 VM that installs Docker + the Elastic Stack
+# (Elasticsearch, Kibana, Fleet Server) on its first boot.
+# Run on the Proxmox host as root. The stack itself is installed inside the VM
+# by elk-docker-install.sh, taken from next to this script or from GitHub.
 # License: MIT
+#
+# Usage:   bash debian13-elk-docker.sh [--yes]
+#
+# Optional environment variables (they also preset the interactive dialogs):
+#   VMID             VM ID                              (default: next free ID)
+#   VM_NAME          VM name and hostname               (default: elk-docker)
+#   STORAGE          Storage pool for the disks         (default: asked, or the only one)
+#   RAM_SIZE         Memory in MB, minimum 4096         (default: 8192)
+#   DISK_SIZE        Disk size in GB, minimum 30        (default: 50)
+#   CORE_COUNT       CPU cores                          (default: 4)
+#   BRIDGE           Network bridge                     (default: vmbr0)
+#   VLAN             VLAN tag                           (default: none)
+#   START_VM         yes | no, with --yes               (default: yes)
+#   SSH_PUBKEY_FILE  Public key to authorize for the 'debian' user
+#   STACK_VERSION / ELK_NODES   passed on to the installer inside the VM
+#   ELK_INSTALLER_URL           where to download elk-docker-install.sh from
 
-source /dev/stdin <<<$(curl -fsSL https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/misc/api.func)
+set -Eeuo pipefail
 
-function header_info {
-  clear
+INSTALLER_URL="${ELK_INSTALLER_URL:-https://raw.githubusercontent.com/fanuelsen/elk-scripts/refs/heads/main/elk-docker-install.sh}"
+IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocloud-amd64.qcow2"
+BACKTITLE="Proxmox VE - Debian 13 + Elastic Stack"
+# Resolved now, before the script changes directory.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+
+ASSUME_YES="no"
+for arg in "$@"; do
+  case "$arg" in
+  -y | --yes) ASSUME_YES="yes" ;;
+  -h | --help)
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $arg (see --help)" >&2
+    exit 1
+    ;;
+  esac
+done
+
+YW=$'\033[33m' BL=$'\033[36m' RD=$'\033[01;31m' GN=$'\033[1;92m' CL=$'\033[m'
+
+msg_info() { printf '  %s%s...%s' "$YW" "$1" "$CL"; }
+msg_ok() { printf '\r\033[K  ✅ %s%s%s\n' "$GN" "$1" "$CL"; }
+msg_error() { printf '\r\033[K  ❌ %s%s%s\n' "$RD" "$1" "$CL" >&2; }
+die() {
+  msg_error "$1"
+  exit 1
+}
+
+TEMP_DIR=""
+WORK_LOG=""
+VM_CREATED="no"
+VM_DONE="no"
+
+cleanup() {
+  if [ "$VM_CREATED" = "yes" ] && [ "$VM_DONE" != "yes" ]; then
+    qm stop "$VMID" >/dev/null 2>&1 || true
+    qm destroy "$VMID" --purge >/dev/null 2>&1 || true
+    echo "  Removed the incomplete VM $VMID" >&2
+  fi
+  cd /
+  if [ -n "$TEMP_DIR" ]; then rm -rf "$TEMP_DIR"; fi
+}
+trap cleanup EXIT
+
+on_error() {
+  local code="$1" line="$2"
+  msg_error "Failed (line $line, exit code $code)"
+  if [ -n "$WORK_LOG" ] && [ -s "$WORK_LOG" ]; then
+    echo "  Last output:" >&2
+    tail -n 25 "$WORK_LOG" | sed 's/^/    /' >&2
+  fi
+  exit "$code"
+}
+trap 'on_error $? $LINENO' ERR
+
+# Run a command with its output going to the work log only.
+quiet() { "$@" >>"$WORK_LOG" 2>&1; }
+
+header_info() {
+  if [ -t 1 ]; then clear; fi
   cat <<"EOF"
     ____       __    _                ________   ________    __ __
    / __ \___  / /_  (_)___ _____     <  /__  /  / ____/ /   / //_/
@@ -15,46 +94,14 @@ function header_info {
  / /_/ /  __/ /_/ / / /_/ / / / /   / /___/ / / /___/ /___/ /| |
 /_____/\___/_.___/_/\__,_/_/ /_/   /_//____/ /_____/_____/_/ |_|
 
-           DEBIAN 13 + DOCKER + ELASTICSEARCH STACK
+           DEBIAN 13 + DOCKER + ELASTIC STACK
+
 EOF
 }
-header_info
-echo -e "\n Loading..."
 
-# Generate unique identifiers
-GEN_MAC=02:$(openssl rand -hex 5 | awk '{print toupper($0)}' | sed 's/\(..\)/\1:/g; s/.$//')
-RANDOM_UUID="$(cat /proc/sys/kernel/random/uuid)"
-NSAPP="debian13-elk-docker"
-var_os="debian"
-var_version="13"
+random_string() { openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c "$1"; }
 
-# Color codes
-YW=$(echo "\033[33m")
-BL=$(echo "\033[36m")
-RD=$(echo "\033[01;31m")
-BGN=$(echo "\033[4;92m")
-GN=$(echo "\033[1;92m")
-DGN=$(echo "\033[32m")
-CL=$(echo "\033[m")
-
-# Error handling
-set -e
-trap 'error_handler $LINENO "$BASH_COMMAND"' ERR
-trap cleanup EXIT
-trap 'post_update_to_api "failed" "INTERRUPTED"' SIGINT
-trap 'post_update_to_api "failed" "TERMINATED"' SIGTERM
-
-function error_handler() {
-  local exit_code="$?"
-  local line_number="$1"
-  local command="$2"
-  local error_message="${RD}[ERROR]${CL} in line ${RD}$line_number${CL}: exit code ${RD}$exit_code${CL}: while executing command ${YW}$command${CL}"
-  post_update_to_api "failed" "${command}"
-  echo -e "\n$error_message\n"
-  cleanup_vmid
-}
-
-function get_valid_nextid() {
+get_valid_nextid() {
   local try_id
   try_id=$(pvesh get /cluster/nextid)
   while true; do
@@ -71,789 +118,221 @@ function get_valid_nextid() {
   echo "$try_id"
 }
 
-function cleanup_vmid() {
-  if qm status $VMID &>/dev/null; then
-    qm stop $VMID &>/dev/null
-    qm destroy $VMID &>/dev/null
-  fi
-}
+# ---------------------------------------------------------------- checks ----
 
-function cleanup() {
-  popd >/dev/null
-  post_update_to_api "done" "none"
-  rm -rf $TEMP_DIR
-}
+header_info
 
-TEMP_DIR=$(mktemp -d)
-pushd $TEMP_DIR >/dev/null
+[ "$(id -u)" -eq 0 ] || die "Please run this script as root on the Proxmox host."
+command -v pveversion >/dev/null 2>&1 || die "This script must be run on a Proxmox VE host."
+[ "$(dpkg --print-architecture)" = "amd64" ] || die "This script only supports amd64 hosts."
 
-function msg_info() {
-  local msg="$1"
-  echo -ne "  ${YW}${msg}${CL}"
-}
-
-function msg_ok() {
-  local msg="$1"
-  echo -e "\r\033[K  ✅ ${GN}${msg}${CL}"
-}
-
-function msg_error() {
-  local msg="$1"
-  echo -e "\r\033[K  ❌ ${RD}${msg}${CL}"
-}
-
-function check_root() {
-  if [[ "$(id -u)" -ne 0 || $(ps -o comm= -p $PPID) == "sudo" ]]; then
-    clear
-    msg_error "Please run this script as root."
-    echo -e "\nExiting..."
-    sleep 2
-    exit
-  fi
-}
-
-function pve_check() {
-  local PVE_VER
-  PVE_VER="$(pveversion | awk -F'/' '{print $2}' | awk -F'-' '{print $1}')"
-
-  if [[ "$PVE_VER" =~ ^8\.([0-9]+) ]]; then
-    local MINOR="${BASH_REMATCH[1]}"
-    if ((MINOR < 0 || MINOR > 9)); then
-      msg_error "This version of Proxmox VE is not supported."
-      msg_error "Supported: Proxmox VE version 8.0 – 8.9"
-      exit 1
-    fi
-    return 0
-  fi
-
-  if [[ "$PVE_VER" =~ ^9\.([0-9]+) ]]; then
-    local MINOR="${BASH_REMATCH[1]}"
-    if ((MINOR != 0)); then
-      msg_error "This version of Proxmox VE is not yet supported."
-      msg_error "Supported: Proxmox VE version 9.0"
-      exit 1
-    fi
-    return 0
-  fi
-
-  msg_error "This version of Proxmox VE is not supported."
-  msg_error "Supported versions: Proxmox VE 8.0 – 8.x or 9.0"
-  exit 1
-}
-
-function arch_check() {
-  if [ "$(dpkg --print-architecture)" != "amd64" ]; then
-    echo -e "\n  ${YW}This script will not work with PiMox! \n"
-    echo -e "Exiting..."
-    sleep 2
-    exit
-  fi
-}
-
-# Generate random passwords (16 characters for security)
-ELASTIC_PASSWORD=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-KIBANA_PASSWORD=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-# Generate random 32 hex character encryption key for Kibana
-KIBANA_ENCRYPTION_KEY=$(openssl rand -hex 16)
-
-# Settings optimized for ELK stack
-VMID=$(get_valid_nextid)
-FORMAT=",efitype=4m"
-MACHINE=""
-DISK_SIZE="50G"       # 50GB for Elasticsearch data
-DISK_CACHE=""
-HN="elk-docker"
-CPU_TYPE=" -cpu host" # Host CPU required for x86-64-v2 (Elasticsearch 9.2+)
-CORE_COUNT="4"        # 4 cores for ELK stack
-RAM_SIZE="8192"       # 8GB RAM for Elasticsearch
-BRG="vmbr0"
-MAC="$GEN_MAC"
-VLAN=""
-MTU=""
-START_VM="no"
-
-echo -e "\n${BGN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "${BGN}  Debian 13 + Docker + Elasticsearch Stack${CL}"
-echo -e "${BGN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "  🆔 VM ID:        ${BL}${VMID}${CL}"
-echo -e "  💾 Disk Size:    ${BL}${DISK_SIZE}${CL}"
-echo -e "  🧠 CPU Cores:    ${BL}${CORE_COUNT}${CL}"
-echo -e "  ⚙️  CPU Type:     ${BL}Host (x86-64-v2 for ES 9.2+)${CL}"
-echo -e "  🛠️  RAM:          ${BL}${RAM_SIZE}MB${CL}"
-echo -e "  🏠 Hostname:     ${BL}${HN}${CL}"
-echo -e "  🌉 Bridge:       ${BL}${BRG}${CL}"
-echo -e "  🔗 MAC:          ${BL}${MAC}${CL}"
-echo -e "  🏷️  VLAN:         ${BL}Default (none)${CL}"
-echo -e "  🐋 Docker:       ${BL}Latest with userns-remap${CL}"
-echo -e "  🔍 Elasticsearch:${GN}3-node cluster + Kibana${CL}"
-echo -e "${BGN}═══════════════════════════════════════════════════════════${CL}\n"
-
-if (whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --title "CONFIRM INSTALLATION" --yesno "Create Debian 13 + Docker + ELK stack with the above settings?\n\nNote: This will deploy a 3-node Elasticsearch cluster with Kibana." 14 75); then
-  :
-else
-  clear
-  echo -e "  ${RD}Installation cancelled${CL}\n"
-  exit
+PVE_VER="$(pveversion | awk -F'/' '{print $2}' | awk -F'-' '{print $1}')"
+PVE_MAJOR="${PVE_VER%%.*}"
+if ! [[ "$PVE_MAJOR" =~ ^[0-9]+$ ]] || [ "$PVE_MAJOR" -lt 8 ]; then
+  die "Proxmox VE ${PVE_VER} is not supported (8.0 or newer is required)."
 fi
 
-# Optional: Allow basic customization
-if (whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --title "CUSTOMIZE" --yesno "Would you like to customize RAM, disk size, and VLAN?" --defaultno 10 60); then
+if [ "$ASSUME_YES" != "yes" ] && { [ ! -t 0 ] || ! command -v whiptail >/dev/null 2>&1; }; then
+  die "No interactive terminal available; run with --yes (see --help for the settings)."
+fi
 
-  if RAM_SIZE=$(whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --inputbox "RAM in MB (minimum 4096, recommended 8192+)" 8 60 8192 --title "RAM SIZE" 3>&1 1>&2 2>&3); then
-    if [[ "$RAM_SIZE" =~ ^[0-9]+$ ]] && [ "$RAM_SIZE" -ge 4096 ]; then
-      echo -e "  RAM set to: ${BL}${RAM_SIZE}MB${CL}"
-    else
-      RAM_SIZE="8192"
-      echo -e "  Invalid input, using default: ${BL}8192MB${CL}"
-    fi
+# -------------------------------------------------------------- settings ----
+
+VMID="${VMID:-$(get_valid_nextid)}"
+HN="${VM_NAME:-elk-docker}"
+RAM_SIZE="${RAM_SIZE:-8192}"
+DISK_SIZE="${DISK_SIZE:-50}"
+DISK_SIZE="${DISK_SIZE%[Gg]}"
+CORE_COUNT="${CORE_COUNT:-4}"
+BRG="${BRIDGE:-vmbr0}"
+VLAN_TAG="${VLAN:-}"
+STORAGE="${STORAGE:-}"
+START_VM="${START_VM:-yes}"
+SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-}"
+GEN_MAC="02:$(openssl rand -hex 5 | awk '{print toupper($0)}' | sed 's/\(..\)/\1:/g; s/.$//')"
+
+show_settings() {
+  echo "  ${BL}Settings${CL}"
+  echo "    • VM ID:      ${VMID}"
+  echo "    • Name:       ${HN}"
+  echo "    • CPU:        ${CORE_COUNT} cores (type: host)"
+  echo "    • RAM:        ${RAM_SIZE}MB"
+  echo "    • Disk:       ${DISK_SIZE}GB"
+  echo "    • Network:    ${BRG}${VLAN_TAG:+, VLAN ${VLAN_TAG}}"
+  echo
+}
+
+show_settings
+
+if [ "$ASSUME_YES" != "yes" ]; then
+  if ! whiptail --backtitle "$BACKTITLE" --title "CONFIRM" --yesno \
+    "Create a Debian 13 VM with Docker and the Elastic Stack\n(Elasticsearch, Kibana, Fleet Server) using the settings shown?" 10 70; then
+    echo "  Cancelled"
+    exit 0
   fi
 
-  if DISK_SIZE=$(whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --inputbox "Disk size in GB (minimum 30, recommended 50+)" 8 60 50 --title "DISK SIZE" 3>&1 1>&2 2>&3); then
-    if [[ "$DISK_SIZE" =~ ^[0-9]+$ ]] && [ "$DISK_SIZE" -ge 30 ]; then
-      DISK_SIZE="${DISK_SIZE}G"
-      echo -e "  Disk size set to: ${BL}${DISK_SIZE}${CL}"
-    else
-      DISK_SIZE="50G"
-      echo -e "  Invalid input, using default: ${BL}50G${CL}"
+  if whiptail --backtitle "$BACKTITLE" --title "CUSTOMIZE" --defaultno --yesno \
+    "Would you like to change RAM, disk size or VLAN?" 9 60; then
+    if INPUT=$(whiptail --backtitle "$BACKTITLE" --title "RAM" --inputbox \
+      "RAM in MB (minimum 4096, 8192+ recommended)" 8 60 "$RAM_SIZE" 3>&1 1>&2 2>&3); then
+      RAM_SIZE="$INPUT"
     fi
-  fi
-
-  if VLAN_INPUT=$(whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --inputbox "VLAN tag (leave empty for no VLAN)" 8 60 --title "VLAN TAG" 3>&1 1>&2 2>&3); then
-    if [ -n "$VLAN_INPUT" ] && [[ "$VLAN_INPUT" =~ ^[0-9]+$ ]] && [ "$VLAN_INPUT" -ge 1 ] && [ "$VLAN_INPUT" -le 4094 ]; then
-      VLAN=",tag=$VLAN_INPUT"
-      echo -e "  VLAN set to: ${BL}${VLAN_INPUT}${CL}"
-    elif [ -z "$VLAN_INPUT" ]; then
-      VLAN=""
-      echo -e "  VLAN: ${BL}None (default)${CL}"
-    else
-      VLAN=""
-      echo -e "  Invalid VLAN, using default: ${BL}None${CL}"
+    if INPUT=$(whiptail --backtitle "$BACKTITLE" --title "DISK" --inputbox \
+      "Disk size in GB (minimum 30, 50+ recommended)" 8 60 "$DISK_SIZE" 3>&1 1>&2 2>&3); then
+      DISK_SIZE="${INPUT%[Gg]}"
+    fi
+    if INPUT=$(whiptail --backtitle "$BACKTITLE" --title "VLAN" --inputbox \
+      "VLAN tag (leave empty for none)" 8 60 "$VLAN_TAG" 3>&1 1>&2 2>&3); then
+      VLAN_TAG="$INPUT"
     fi
   fi
 fi
 
-check_root
-arch_check
-pve_check
+[[ "$VMID" =~ ^[0-9]+$ ]] || die "Invalid VM ID: $VMID"
+if [ -f "/etc/pve/qemu-server/${VMID}.conf" ] || [ -f "/etc/pve/lxc/${VMID}.conf" ]; then
+  die "VM ID $VMID is already in use."
+fi
+{ [[ "$RAM_SIZE" =~ ^[0-9]+$ ]] && [ "$RAM_SIZE" -ge 4096 ]; } || die "RAM must be a number of MB, at least 4096 (got: $RAM_SIZE)"
+{ [[ "$DISK_SIZE" =~ ^[0-9]+$ ]] && [ "$DISK_SIZE" -ge 30 ]; } || die "Disk size must be a number of GB, at least 30 (got: $DISK_SIZE)"
+{ [[ "$CORE_COUNT" =~ ^[0-9]+$ ]] && [ "$CORE_COUNT" -ge 2 ]; } || die "CPU cores must be a number, at least 2 (got: $CORE_COUNT)"
+if [ -n "$VLAN_TAG" ]; then
+  { [[ "$VLAN_TAG" =~ ^[0-9]+$ ]] && [ "$VLAN_TAG" -ge 1 ] && [ "$VLAN_TAG" -le 4094 ]; } || die "Invalid VLAN tag: $VLAN_TAG"
+fi
+if [ -n "$SSH_PUBKEY_FILE" ] && [ ! -r "$SSH_PUBKEY_FILE" ]; then
+  die "SSH public key file not found: $SSH_PUBKEY_FILE"
+fi
+[ -e "/sys/class/net/${BRG}" ] || die "Network bridge ${BRG} does not exist on this host."
 
-post_to_api_vm
+# --------------------------------------------------------------- storage ----
 
-msg_info "Validating Storage"
-while read -r line; do
-  TAG=$(echo $line | awk '{print $1}')
-  TYPE=$(echo $line | awk '{printf "%-10s", $2}')
-  FREE=$(echo $line | numfmt --field 4-6 --from-unit=K --to=iec --format %.2f | awk '{printf( "%9sB", $6)}')
-  ITEM="  Type: $TYPE Free: $FREE "
-  OFFSET=2
-  if [[ $((${#ITEM} + $OFFSET)) -gt ${MSG_MAX_LENGTH:-} ]]; then
-    MSG_MAX_LENGTH=$((${#ITEM} + $OFFSET))
-  fi
+STORAGE_MENU=()
+STORAGE_NAMES=()
+MSG_MAX_LENGTH=0
+while read -r TAG TYPE _ _ _ FREE _; do
+  [ -n "$TAG" ] || continue
+  ITEM="  Type: $(printf '%-10s' "$TYPE") Free: $(numfmt --from-unit=K --to=iec --format %.1f "$FREE")B "
+  if [ $((${#ITEM} + 2)) -gt "$MSG_MAX_LENGTH" ]; then MSG_MAX_LENGTH=$((${#ITEM} + 2)); fi
   STORAGE_MENU+=("$TAG" "$ITEM" "OFF")
+  STORAGE_NAMES+=("$TAG")
 done < <(pvesm status -content images | awk 'NR>1')
-VALID=$(pvesm status -content images | awk 'NR>1')
-if [ -z "$VALID" ]; then
-  msg_error "Unable to detect a valid storage location."
-  exit
-elif [ $((${#STORAGE_MENU[@]} / 3)) -eq 1 ]; then
-  STORAGE=${STORAGE_MENU[0]}
+
+if [ "${#STORAGE_NAMES[@]}" -eq 0 ]; then
+  die "No storage that can hold VM disks was found."
+elif [ -n "$STORAGE" ]; then
+  [[ " ${STORAGE_NAMES[*]} " == *" $STORAGE "* ]] || die "Storage '$STORAGE' cannot hold VM disks. Available: ${STORAGE_NAMES[*]}"
+elif [ "${#STORAGE_NAMES[@]}" -eq 1 ]; then
+  STORAGE="${STORAGE_NAMES[0]}"
+elif [ "$ASSUME_YES" = "yes" ]; then
+  die "Several storages are available; choose one with STORAGE=<name>. Available: ${STORAGE_NAMES[*]}"
 else
-  while [ -z "${STORAGE:+x}" ]; do
-    STORAGE=$(whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --title "Storage Pools" --radiolist \
-      "Select storage pool for ${HN}:\n" \
-      16 $(($MSG_MAX_LENGTH + 23)) 6 \
-      "${STORAGE_MENU[@]}" 3>&1 1>&2 2>&3)
+  while [ -z "$STORAGE" ]; do
+    STORAGE=$(whiptail --backtitle "$BACKTITLE" --title "Storage Pools" --radiolist \
+      "Select the storage pool for ${HN}:\n" 16 $((MSG_MAX_LENGTH + 23)) 6 \
+      "${STORAGE_MENU[@]}" 3>&1 1>&2 2>&3) || die "Cancelled"
   done
 fi
-msg_ok "Using ${BL}$STORAGE${CL} for Storage"
+msg_ok "Using ${STORAGE} for storage"
 
-# Install libguestfs-tools if not present
-if ! command -v virt-customize &>/dev/null; then
+# ----------------------------------------------------------------- image ----
+
+TEMP_DIR="$(mktemp -d)"
+WORK_LOG="$TEMP_DIR/work.log"
+cd "$TEMP_DIR"
+
+if ! command -v virt-customize >/dev/null 2>&1; then
   msg_info "Installing libguestfs-tools"
-  apt-get -qq update >/dev/null
-  apt-get -qq install libguestfs-tools -y >/dev/null
+  quiet apt-get update
+  DEBIAN_FRONTEND=noninteractive quiet apt-get install -y libguestfs-tools
   msg_ok "Installed libguestfs-tools"
 fi
 
-msg_info "Downloading Debian 13 Minimal Image"
-URL=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocloud-amd64.qcow2
-echo -e "\n  Source: ${BL}${URL}${CL}"
-
-if ! curl -f#SL -o "$(basename "$URL")" "$URL"; then
-  msg_error "Failed to download image"
-  exit 1
-fi
-
-echo -en "\e[1A\e[0K"
-FILE=$(basename $URL)
-msg_ok "Downloaded ${BL}${FILE}${CL}"
-
-# Generate random root password
-ROOT_PASSWORD=$(openssl rand -base64 16 | tr -d "=+/" | cut -c1-16)
-
-msg_info "Installing Docker with userns-remap into image"
-# Install Docker and dependencies
-virt-customize -q -a "${FILE}" --install qemu-guest-agent,apt-transport-https,ca-certificates,curl,gnupg >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "mkdir -p /etc/apt/keyrings && curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian trixie stable' > /etc/apt/sources.list.d/docker.list" >/dev/null &&
-  virt-customize -q -a "${FILE}" --update >/dev/null &&
-  virt-customize -q -a "${FILE}" --install docker-ce,docker-ce-cli,containerd.io,docker-compose-plugin >/dev/null
-msg_ok "Installed Docker packages"
-
-msg_info "Configuring Docker userns-remap security"
-# Create dockremap user with specific UID/GID ranges
-virt-customize -q -a "${FILE}" --run-command "useradd -r -s /usr/sbin/nologin -u 100000 dockremap" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'dockremap:100000:65536' >> /etc/subuid" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'dockremap:100000:65536' >> /etc/subgid" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "mkdir -p /etc/docker" >/dev/null
-
-# Configure Docker daemon with userns-remap
-virt-customize -q -a "${FILE}" --run-command "cat > /etc/docker/daemon.json << 'DOCKER_EOF'
-{
-  \"userns-remap\": \"dockremap\",
-  \"log-driver\": \"json-file\",
-  \"log-opts\": {
-    \"max-size\": \"10m\",
-    \"max-file\": \"3\"
-  },
-  \"storage-driver\": \"overlay2\"
-}
-DOCKER_EOF
-" >/dev/null
-
-# Enable and configure Docker service
-virt-customize -q -a "${FILE}" --run-command "systemctl enable docker" >/dev/null &&
-  virt-customize -q -a "${FILE}" --hostname "${HN}" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo -n > /etc/machine-id" >/dev/null
-msg_ok "Configured Docker with userns-remap"
-
-msg_info "Configuring Elasticsearch kernel parameters"
-# Set vm.max_map_count permanently for Elasticsearch
-virt-customize -q -a "${FILE}" --run-command "echo 'vm.max_map_count=262144' >> /etc/sysctl.conf" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-elasticsearch.conf" >/dev/null
-msg_ok "Configured kernel parameters for Elasticsearch"
-
-msg_info "Creating user account with Docker access"
-# Install sudo, openssh-server, set root password, and create debian user with password and docker group access
-virt-customize -q -a "${FILE}" --install sudo,openssh-server >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'root:${ROOT_PASSWORD}' | chpasswd" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "useradd -m -s /bin/bash debian" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'debian:debian' | chpasswd" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "usermod -aG sudo,docker debian" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "echo 'debian ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/debian" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "chmod 440 /etc/sudoers.d/debian" >/dev/null
-msg_ok "Created user: ${BL}debian${CL} / ${BL}debian${CL}"
-
-msg_info "Deploying Elasticsearch stack configuration"
-# Create ELK directory structure
-virt-customize -q -a "${FILE}" --run-command "mkdir -p /docker/elk" >/dev/null
-
-# Create docker-compose.yml for Elasticsearch
-virt-customize -q -a "${FILE}" --run-command "cat > /docker/elk/docker-compose.yml << 'COMPOSE_EOF'
-services:
-  setup:
-    container_name: setup
-    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-    user: \"0\"
-    command: >
-      bash -c '
-        if [ x\${ELASTIC_PASSWORD} == x ]; then
-          echo \"Set the ELASTIC_PASSWORD environment variable in the .env file\";
-          exit 1;
-        elif [ x\${KIBANA_PASSWORD} == x ]; then
-          echo \"Set the KIBANA_PASSWORD environment variable in the .env file\";
-          exit 1;
-        fi;
-        if [ ! -f config/certs/ca.zip ]; then
-          echo \"Creating CA\";
-          bin/elasticsearch-certutil ca --silent --pem -out config/certs/ca.zip;
-          unzip config/certs/ca.zip -d config/certs;
-        fi;
-        if [ ! -f config/certs/certs.zip ]; then
-          echo \"Creating certs\";
-          echo -ne \
-          \"instances:\n\"\
-          \"  - name: es01\n\"\
-          \"    dns:\n\"\
-          \"      - es01\n\"\
-          \"      - localhost\n\"\
-          \"    ip:\n\"\
-          \"      - 127.0.0.1\n\"\
-          \"  - name: es02\n\"\
-          \"    dns:\n\"\
-          \"      - es02\n\"\
-          \"      - localhost\n\"\
-          \"    ip:\n\"\
-          \"      - 127.0.0.1\n\"\
-          \"  - name: es03\n\"\
-          \"    dns:\n\"\
-          \"      - es03\n\"\
-          \"      - localhost\n\"\
-          \"    ip:\n\"\
-          \"      - 127.0.0.1\n\"\
-          > config/certs/instances.yml;
-          bin/elasticsearch-certutil cert --silent --pem -out config/certs/certs.zip --in config/certs/instances.yml --ca-cert config/certs/ca/ca.crt --ca-key config/certs/ca/ca.key;
-          unzip config/certs/certs.zip -d config/certs;
-        fi;
-        echo \"Setting file permissions\"
-        chown -R root:root config/certs;
-        find . -type d -exec chmod 750 \{\} \;;
-        find . -type f -exec chmod 640 \{\} \;;
-        echo \"Waiting for Elasticsearch availability\";
-        until curl -s --cacert config/certs/ca/ca.crt https://es01:9200 | grep -q \"missing authentication credentials\"; do sleep 30; done;
-        echo \"Setting kibana_system password\";
-        until curl -s -X POST --cacert config/certs/ca/ca.crt -u \"elastic:\${ELASTIC_PASSWORD}\" -H \"Content-Type: application/json\" https://es01:9200/_security/user/kibana_system/_password -d \"{\\\"password\\\":\\\"\${KIBANA_PASSWORD}\\\"}\" | grep -q \"^{}\"; do sleep 10; done;
-        echo \"All done!\";
-      '
-    healthcheck:
-      test: [\"CMD-SHELL\", \"[ -f config/certs/es01/es01.crt ]\"]
-      interval: 1s
-      timeout: 5s
-      retries: 120
-
-  es01:
-    container_name: es01
-    depends_on:
-      setup:
-        condition: service_healthy
-    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata01:/usr/share/elasticsearch/data
-    ports:
-      - \${ES_PORT}:9200
-    environment:
-      - node.name=es01
-      - cluster.name=\${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es02,es03
-      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es01/es01.key
-      - xpack.security.http.ssl.certificate=certs/es01/es01.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es01/es01.key
-      - xpack.security.transport.ssl.certificate=certs/es01/es01.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=\${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: \${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          \"CMD-SHELL\",
-          \"curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'\",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  es02:
-    container_name: es02
-    depends_on:
-      - es01
-    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata02:/usr/share/elasticsearch/data
-    environment:
-      - node.name=es02
-      - cluster.name=\${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es01,es03
-      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es02/es02.key
-      - xpack.security.http.ssl.certificate=certs/es02/es02.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es02/es02.key
-      - xpack.security.transport.ssl.certificate=certs/es02/es02.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=\${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: \${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          \"CMD-SHELL\",
-          \"curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'\",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  es03:
-    container_name: es03
-    depends_on:
-      - es02
-    image: docker.elastic.co/elasticsearch/elasticsearch:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs
-      - esdata03:/usr/share/elasticsearch/data
-    environment:
-      - node.name=es03
-      - cluster.name=\${CLUSTER_NAME}
-      - cluster.initial_master_nodes=es01,es02,es03
-      - discovery.seed_hosts=es01,es02
-      - ELASTIC_PASSWORD=\${ELASTIC_PASSWORD}
-      - bootstrap.memory_lock=true
-      - xpack.security.enabled=true
-      - xpack.security.http.ssl.enabled=true
-      - xpack.security.http.ssl.key=certs/es03/es03.key
-      - xpack.security.http.ssl.certificate=certs/es03/es03.crt
-      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.enabled=true
-      - xpack.security.transport.ssl.key=certs/es03/es03.key
-      - xpack.security.transport.ssl.certificate=certs/es03/es03.crt
-      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
-      - xpack.security.transport.ssl.verification_mode=certificate
-      - xpack.license.self_generated.type=\${LICENSE}
-      - xpack.ml.use_auto_machine_memory_percent=true
-    mem_limit: \${MEM_LIMIT}
-    ulimits:
-      memlock:
-        soft: -1
-        hard: -1
-    healthcheck:
-      test:
-        [
-          \"CMD-SHELL\",
-          \"curl -s --cacert config/certs/ca/ca.crt https://localhost:9200 | grep -q 'missing authentication credentials'\",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-  kibana:
-    container_name: kibana
-    depends_on:
-      es01:
-        condition: service_healthy
-      es02:
-        condition: service_healthy
-      es03:
-        condition: service_healthy
-    image: docker.elastic.co/kibana/kibana:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/kibana/config/certs
-      - kibanadata:/usr/share/kibana/data
-    ports:
-      - \${KIBANA_PORT}:5601
-    environment:
-      - SERVERNAME=kibana
-      - ELASTICSEARCH_HOSTS=https://es01:9200
-      - ELASTICSEARCH_USERNAME=kibana_system
-      - ELASTICSEARCH_PASSWORD=\${KIBANA_PASSWORD}
-      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
-      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=\${XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY}
-    mem_limit: \${MEM_LIMIT}
-    healthcheck:
-      test:
-        [
-          \"CMD-SHELL\",
-          \"curl -s -I http://localhost:5601 | grep -q 'HTTP/1.1 302 Found'\",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-
-volumes:
-  certs:
-    driver: local
-  esdata01:
-    driver: local
-  esdata02:
-    driver: local
-  esdata03:
-    driver: local
-  kibanadata:
-    driver: local
-COMPOSE_EOF
-" >/dev/null
-
-# Create .env file with randomized passwords
-virt-customize -q -a "${FILE}" --run-command "cat > /docker/elk/.env << 'ENV_EOF'
-# Password for the 'elastic' user (at least 6 characters)
-ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
-
-# Password for the 'kibana_system' user (at least 6 characters)
-KIBANA_PASSWORD=${KIBANA_PASSWORD}
-
-# Version of Elastic products
-STACK_VERSION=9.2.0
-
-# Set the cluster name
-CLUSTER_NAME=docker-cluster
-
-# Set to 'basic' or 'trial' to automatically start the 30-day trial
-LICENSE=basic
-
-# Port to expose Elasticsearch HTTP API to the host
-ES_PORT=9200
-
-# Port to expose Kibana to the host
-KIBANA_PORT=5601
-
-# Increase or decrease based on the available host memory (in bytes)
-# 2GB = 2147483648 bytes (minimum recommended for Elasticsearch)
-MEM_LIMIT=2147483648
-
-# Kibana encryption key for saved objects (32 hex characters)
-XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
-ENV_EOF
-" >/dev/null
-
-# Create Fleet Server setup script
-virt-customize -q -a "${FILE}" --run-command "cat > /docker/elk/setup-fleet.sh << 'FLEET_EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-# ======================================================
-# Fully Automatic Fleet Server Bootstrap for Docker ELK
-# Handles self-signed certs, dynamic STACK_VERSION, mounts existing Docker volume for SSL
-# ======================================================
-
-ES_CONTAINER=\"es01\"
-KIBANA_CONTAINER=\"kibana\"
-ES_URL=\"https://es01:9200\"
-KIBANA_URL=\"http://kibana:5601\"
-CA_PATH=\"/usr/share/elasticsearch/config/certs/ca/ca.crt\"
-ENV_FILE=\".env\"
-
-# --- Load STACK_VERSION from .env if exists ---
-STACK_VERSION=\"8.15.0\" # default
-if [ -f \"\$ENV_FILE\" ]; then
-    export \$(grep -v '^#' \"\$ENV_FILE\" | xargs)
-    STACK_VERSION=\"\${STACK_VERSION:-\$STACK_VERSION}\"
-fi
-
-echo \"🚀 Starting Fleet Server setup (ELK \$STACK_VERSION)...\"
-
-# --- Wait until Elasticsearch is ready ---
-echo \"⏳ Waiting for Elasticsearch to be ready...\"
-until docker exec \"\$ES_CONTAINER\" bash -c \"curl -s -u elastic:\\\$ELASTIC_PASSWORD --cacert \$CA_PATH \$ES_URL >/dev/null 2>&1\"; do
-  sleep 5
-done
-echo \"✅ Elasticsearch is ready.\"
-
-# --- Wait until Kibana is ready ---
-echo \"⏳ Waiting for Kibana to be ready...\"
-until docker exec \"\$ES_CONTAINER\" bash -c \"curl -s \$KIBANA_URL/api/status | grep -q '\\\"overall\\\":{\\\"level\\\":\\\"available\\\"'\"; do
-  sleep 5
-done
-echo \"✅ Kibana is ready.\"
-
-# --- Create Fleet Server service token ---
-echo \"🔐 Creating Fleet Server service token...\"
-SERVICE_TOKEN_JSON=\$(docker exec \"\$ES_CONTAINER\" bash -c \\
-  \"curl -s -u elastic:\\\$ELASTIC_PASSWORD --cacert \$CA_PATH -X POST '\$ES_URL/_security/service/elastic/fleet-server/credential/token'\")
-SERVICE_TOKEN=\$(echo \"\$SERVICE_TOKEN_JSON\" | grep -oP '\"value\"\\s*:\\s*\"\\K[^\"]+')
-echo \"✅ Service token created.\"
-
-# --- Check if Fleet Server policy exists ---
-echo \"🔍 Checking for existing Fleet Server policy...\"
-POLICY_JSON=\$(docker exec \"\$ES_CONTAINER\" bash -c \\
-  \"curl -s -u elastic:\\\$ELASTIC_PASSWORD -X GET '\$KIBANA_URL/api/fleet/agent_policies' -H 'kbn-xsrf: true'\")
-POLICY_EXISTS=\$(echo \"\$POLICY_JSON\" | grep -o '\"id\":\"fleet-server-policy\"' || true)
-
-if [ -z \"\$POLICY_EXISTS\" ]; then
-  echo \"⚙️  Creating Fleet Server agent policy...\"
-  docker exec \"\$ES_CONTAINER\" bash -c \\
-    \"curl -s -u elastic:\\\$ELASTIC_PASSWORD -X POST '\$KIBANA_URL/api/fleet/agent_policies' \\
-     -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \\
-     -d '{\\\"id\\\":\\\"fleet-server-policy\\\",\\\"name\\\":\\\"Fleet Server policy\\\",\\\"namespace\\\":\\\"default\\\",\\\"has_fleet_server\\\":true}'\" >/dev/null
-  echo \"✅ Fleet Server policy created.\"
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/elk-docker-install.sh" ]; then
+  cp "$SCRIPT_DIR/elk-docker-install.sh" installer.sh
+  msg_ok "Using installer from ${SCRIPT_DIR}/elk-docker-install.sh"
 else
-  echo \"✅ Fleet Server policy already exists.\"
+  msg_info "Downloading the Elastic Stack installer"
+  curl -fsSL -o installer.sh "$INSTALLER_URL" || die "Could not download $INSTALLER_URL"
+  msg_ok "Downloaded the Elastic Stack installer"
 fi
+bash -n installer.sh || die "The Elastic Stack installer is not a valid script."
 
-# --- Create Fleet enrollment token ---
-echo \"🎟️ Creating Fleet enrollment token...\"
-ENROLLMENT_JSON=\$(docker exec \"\$ES_CONTAINER\" bash -c \\
-  \"curl -s -u elastic:\\\$ELASTIC_PASSWORD -X POST '\$KIBANA_URL/api/fleet/enrollment_api_keys' \\
-   -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \\
-   -d '{\\\"policy_id\\\":\\\"fleet-server-policy\\\"}'\")
-ENROLLMENT_TOKEN=\$(echo \"\$ENROLLMENT_JSON\" | grep -oP '\\\"api_key\\\"\\s*:\\s*\\\"\\K[^\\\"]+')
-echo \"✅ Enrollment token created.\"
+FILE="$(basename "$IMAGE_URL")"
+echo "  Downloading ${IMAGE_URL}"
+curl -f#SL -o "$FILE" "$IMAGE_URL" || die "Failed to download the Debian 13 image."
+msg_ok "Downloaded ${FILE}"
 
-# --- Start Fleet Server container ---
-echo \"📥 Pulling Fleet Server image...\"
-docker pull docker.elastic.co/elastic-agent/elastic-agent:\"\$STACK_VERSION\"
+ROOT_PASSWORD="$(random_string 20)"
+DEBIAN_PASSWORD="$(random_string 20)"
+ELASTIC_PASSWORD="$(random_string 20)"
+KIBANA_PASSWORD="$(random_string 20)"
 
-echo \"🚀 Starting Fleet Server container...\"
-docker run -d --name fleet-server \\
-  --net \$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' \"\$ES_CONTAINER\") \\
-  -v elk_certs:/usr/share/elasticsearch/config/certs:ro \\
-  -e FLEET_SERVER_ENABLE=1 \\
-  -e FLEET_SERVER_ELASTICSEARCH_HOST=\"\$ES_URL\" \\
-  -e FLEET_SERVER_SERVICE_TOKEN=\"\$SERVICE_TOKEN\" \\
-  -e FLEET_SERVER_ELASTICSEARCH_CA=\"\$CA_PATH\" \\
-  -e FLEET_ENROLL=1 \\
-  -e FLEET_ENROLLMENT_TOKEN=\"\$ENROLLMENT_TOKEN\" \\
-  -e FLEET_URL=https://fleet-server:8220 \\
-  -p 8220:8220 \\
-  docker.elastic.co/elastic-agent/elastic-agent:\"\$STACK_VERSION\"
+# Secrets go into the image through files, not the command line.
+umask 077
+echo "$ROOT_PASSWORD" >root.pw
+echo "$DEBIAN_PASSWORD" >debian.pw
+{
+  echo "ELASTIC_PASSWORD=${ELASTIC_PASSWORD}"
+  echo "KIBANA_PASSWORD=${KIBANA_PASSWORD}"
+  if [ -n "${STACK_VERSION:-}" ]; then echo "STACK_VERSION=${STACK_VERSION}"; fi
+  if [ -n "${ELK_NODES:-}" ]; then echo "ELK_NODES=${ELK_NODES}"; fi
+} >elk-install.env
+umask 022
 
-echo \"✅ Fleet Server container started.\"
-echo \"⏳ Waiting for Fleet Server to be healthy...\"
-while ! curl -s -k https://localhost:8220/api/status 2>/dev/null | grep -q '\"status\":\"HEALTHY\"'; do
-  echo \"   Fleet Server not ready yet, waiting...\"
-  sleep 5
-done
-echo \"✅ Fleet Server is healthy!\"
-
-# --- Add Fleet Server to docker-compose.yml ---
-echo \"📝 Adding Fleet Server to docker-compose.yml...\"
-
-# Create fleet-server service definition in a temp file
-cat > /tmp/fleet-service.yml << 'FLEET_SERVICE_EOF'
-
-  fleet-server:
-    container_name: fleet-server
-    depends_on:
-      es01:
-        condition: service_healthy
-      kibana:
-        condition: service_healthy
-    image: docker.elastic.co/elastic-agent/elastic-agent:\${STACK_VERSION}
-    volumes:
-      - certs:/usr/share/elasticsearch/config/certs:ro
-    ports:
-      - 8220:8220
-    environment:
-      - FLEET_SERVER_ENABLE=1
-      - FLEET_SERVER_ELASTICSEARCH_HOST=https://es01:9200
-      - FLEET_SERVER_SERVICE_TOKEN=\${FLEET_SERVICE_TOKEN}
-      - FLEET_SERVER_ELASTICSEARCH_CA=/usr/share/elasticsearch/config/certs/ca/ca.crt
-      - FLEET_ENROLL=1
-      - FLEET_ENROLLMENT_TOKEN=\${FLEET_ENROLLMENT_TOKEN}
-      - FLEET_URL=https://fleet-server:8220
-    mem_limit: \${MEM_LIMIT}
-    restart: unless-stopped
-    healthcheck:
-      test:
-        [
-          \"CMD-SHELL\",
-          \"curl -s -k https://localhost:8220/api/status | grep -q '\\\"status\\\":\\\"HEALTHY\\\"'\",
-        ]
-      interval: 10s
-      timeout: 10s
-      retries: 120
-FLEET_SERVICE_EOF
-
-# Insert the fleet-server service before the volumes section
-awk '/^volumes:/ {system(\"cat /tmp/fleet-service.yml\")} {print}' docker-compose.yml > /tmp/docker-compose-new.yml
-mv /tmp/docker-compose-new.yml docker-compose.yml
-rm /tmp/fleet-service.yml
-
-
-# --- Save tokens to .env file ---
-echo \"💾 Saving Fleet tokens to .env file...\"
-cat >> .env << ENV_FLEET_EOF
-
-# Fleet Server tokens (auto-generated during setup)
-FLEET_SERVICE_TOKEN=\${SERVICE_TOKEN}
-FLEET_ENROLLMENT_TOKEN=\${ENROLLMENT_TOKEN}
-ENV_FLEET_EOF
-
-# --- Stop manual container and start via docker compose ---
-echo \"🔄 Transitioning Fleet Server to docker compose management...\"
-docker stop fleet-server >/dev/null 2>&1 || true
-docker rm fleet-server >/dev/null 2>&1 || true
-docker compose up -d fleet-server
-
-echo \"\"
-echo \"✅ Fleet Server successfully added to ELK stack!\"
-echo \"   - Fleet Server is now managed by docker compose\"
-echo \"   - Service will persist across docker compose restarts\"
-echo \"   - Access Fleet at: http://localhost:5601/app/fleet\"
-FLEET_EOF
-" >/dev/null
-
-# Set proper ownership and permissions
-virt-customize -q -a "${FILE}" --run-command "chmod 600 /docker/elk/.env" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "chmod +x /docker/elk/setup-fleet.sh" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "chown -R debian:debian /docker" >/dev/null
-
-# Create state directory for ELK service markers
-virt-customize -q -a "${FILE}" --run-command "mkdir -p /var/lib/elk" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "chown debian:debian /var/lib/elk" >/dev/null
-
-# Create elk-stack.service for first-boot ELK stack setup
-virt-customize -q -a "${FILE}" --run-command "cat > /etc/systemd/system/elk-stack.service << 'SYSTEMD_ELK_EOF'
+# First boot: install Docker and the stack. Runs again on the next boot if it
+# failed (for example without network), and never again once it succeeded.
+cat >elk-firstboot.service <<'UNIT_EOF'
 [Unit]
-Description=Elasticsearch Stack - First Boot Setup
-After=network-online.target docker.service
+Description=Elastic Stack first-boot installation
+After=network-online.target
 Wants=network-online.target
-Requires=docker.service
-ConditionPathExists=!/var/lib/elk/.elk-initialized
+ConditionPathExists=!/var/lib/elk/.installed
 
 [Service]
 Type=oneshot
-User=debian
-Group=debian
-WorkingDirectory=/docker/elk
-ExecStart=/usr/bin/docker compose up -d
-ExecStartPost=/usr/bin/touch /var/lib/elk/.elk-initialized
+RemainAfterExit=yes
+EnvironmentFile=-/etc/elk-install.env
+ExecStart=/usr/local/sbin/elk-docker-install.sh --yes
+ExecStartPost=/bin/sh -c 'mkdir -p /var/lib/elk && touch /var/lib/elk/.installed && rm -f /etc/elk-install.env'
+TimeoutStartSec=3600
+StandardOutput=journal+console
+StandardError=journal+console
 
 [Install]
 WantedBy=multi-user.target
-SYSTEMD_ELK_EOF
-" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "systemctl daemon-reload && systemctl enable elk-stack.service" >/dev/null
+UNIT_EOF
 
-# Create fleet-setup.service for first-boot Fleet enrollment
-virt-customize -q -a "${FILE}" --run-command "cat > /etc/systemd/system/fleet-setup.service << 'SYSTEMD_FLEET_EOF'
-[Unit]
-Description=Elasticsearch Fleet Server - First Boot Enrollment
-After=elk-stack.service
-ConditionPathExists=/var/lib/elk/.elk-initialized
-ConditionPathExists=!/var/lib/elk/.fleet-initialized
+msg_info "Customizing the image (packages, users, first-boot installer)"
+CUSTOMIZE_ARGS=(-q -a "$FILE"
+  --install qemu-guest-agent,sudo,openssh-server,ca-certificates,curl
+  --hostname "$HN"
+  --run-command "useradd -m -s /bin/bash -G sudo debian"
+  --root-password "file:$TEMP_DIR/root.pw"
+  --password "debian:file:$TEMP_DIR/debian.pw"
+  --upload "$TEMP_DIR/installer.sh:/usr/local/sbin/elk-docker-install.sh"
+  --chmod "0755:/usr/local/sbin/elk-docker-install.sh"
+  --upload "$TEMP_DIR/elk-install.env:/etc/elk-install.env"
+  --chmod "0600:/etc/elk-install.env"
+  --upload "$TEMP_DIR/elk-firstboot.service:/etc/systemd/system/elk-firstboot.service"
+  --run-command "systemctl enable elk-firstboot.service"
+  --run-command "apt-get clean"
+  --run-command "truncate -s 0 /etc/machine-id")
+if [ -n "$SSH_PUBKEY_FILE" ]; then
+  CUSTOMIZE_ARGS+=(--ssh-inject "debian:file:$SSH_PUBKEY_FILE")
+fi
+quiet virt-customize "${CUSTOMIZE_ARGS[@]}"
+msg_ok "Image customized"
 
-[Service]
-Type=oneshot
-User=debian
-Group=debian
-WorkingDirectory=/docker/elk
-ExecStartPre=/bin/bash -c 'while ! curl -sf http://localhost:5601/api/status >/dev/null 2>&1; do echo \"Waiting for Kibana...\"; sleep 5; done; sleep 10'
-ExecStart=/docker/elk/setup-fleet.sh
-ExecStartPost=/usr/bin/touch /var/lib/elk/.fleet-initialized
+msg_info "Expanding the root partition to ${DISK_SIZE}GB"
+quiet qemu-img create -f qcow2 expanded.qcow2 "${DISK_SIZE}G"
+quiet virt-resize --expand /dev/sda1 "$FILE" expanded.qcow2
+mv expanded.qcow2 "$FILE"
+msg_ok "Expanded the image to ${DISK_SIZE}GB"
 
-[Install]
-WantedBy=multi-user.target
-SYSTEMD_FLEET_EOF
-" >/dev/null &&
-  virt-customize -q -a "${FILE}" --run-command "systemctl daemon-reload && systemctl enable fleet-setup.service" >/dev/null
+# -------------------------------------------------------------------- VM ----
 
-msg_ok "Deployed Elasticsearch stack configuration"
-
-msg_info "Expanding root partition to ${DISK_SIZE}"
-qemu-img create -f qcow2 expanded.qcow2 ${DISK_SIZE} >/dev/null 2>&1
-virt-resize --expand /dev/sda1 ${FILE} expanded.qcow2 >/dev/null 2>&1
-mv expanded.qcow2 ${FILE} >/dev/null 2>&1
-msg_ok "Expanded image to ${DISK_SIZE}"
-
-# Determine storage type and set appropriate disk parameters
-STORAGE_TYPE=$(pvesm status -storage $STORAGE | awk 'NR>1 {print $2}')
-case $STORAGE_TYPE in
-nfs | dir)
+STORAGE_TYPE="$(pvesm status -storage "$STORAGE" | awk 'NR>1 {print $2}')"
+case "$STORAGE_TYPE" in
+nfs | dir | cifs)
   DISK_EXT=".qcow2"
   DISK_REF="$VMID/"
   DISK_IMPORT="-format qcow2"
@@ -863,7 +342,6 @@ btrfs)
   DISK_EXT=".raw"
   DISK_REF="$VMID/"
   DISK_IMPORT="-format raw"
-  FORMAT=",efitype=4m"
   THIN=""
   ;;
 *)
@@ -873,82 +351,98 @@ btrfs)
   THIN="discard=on,ssd=1,"
   ;;
 esac
+DISK0="vm-${VMID}-disk-0${DISK_EXT}"
+DISK1="vm-${VMID}-disk-1${DISK_EXT}"
+DISK0_REF="${STORAGE}:${DISK_REF}${DISK0}"
+DISK1_REF="${STORAGE}:${DISK_REF}${DISK1}"
 
-for i in {0,1}; do
-  disk="DISK$i"
-  eval DISK${i}=vm-${VMID}-disk-${i}${DISK_EXT:-}
-  eval DISK${i}_REF=${STORAGE}:${DISK_REF:-}${!disk}
-done
-
-msg_info "Creating ELK Docker VM"
-qm create $VMID -agent 1${MACHINE} -tablet 0 -localtime 1 -bios ovmf${CPU_TYPE} -cores $CORE_COUNT -memory $RAM_SIZE \
-  -name $HN -tags elk,docker,elasticsearch -net0 virtio,bridge=$BRG,macaddr=$MAC$VLAN$MTU -onboot 0 -ostype l26 -scsihw virtio-scsi-pci
-
-pvesm alloc $STORAGE $VMID $DISK0 4M 1>&/dev/null
-qm importdisk $VMID ${FILE} $STORAGE ${DISK_IMPORT:-} 1>&/dev/null
-
-qm set $VMID \
-  -efidisk0 ${DISK0_REF}${FORMAT} \
-  -scsi0 ${DISK1_REF},${DISK_CACHE}${THIN}size=${DISK_SIZE} \
+msg_info "Creating the VM"
+VM_CREATED="yes"
+# CPU type 'host' is required: Elasticsearch 9 needs x86-64-v2 instructions.
+quiet qm create "$VMID" -agent 1 -tablet 0 -bios ovmf -cpu host -cores "$CORE_COUNT" -memory "$RAM_SIZE" \
+  -name "$HN" -tags elk,docker,elasticsearch \
+  -net0 "virtio,bridge=${BRG},macaddr=${GEN_MAC}${VLAN_TAG:+,tag=${VLAN_TAG}}" \
+  -onboot 1 -ostype l26 -scsihw virtio-scsi-pci
+quiet pvesm alloc "$STORAGE" "$VMID" "$DISK0" 4M
+# shellcheck disable=SC2086
+quiet qm importdisk "$VMID" "$FILE" "$STORAGE" $DISK_IMPORT
+quiet qm set "$VMID" \
+  -efidisk0 "${DISK0_REF},efitype=4m" \
+  -scsi0 "${DISK1_REF},${THIN}size=${DISK_SIZE}G" \
   -boot order=scsi0 \
-  -serial0 socket >/dev/null
+  -serial0 socket
+quiet qm set "$VMID" -description "<div align='center'><h2>Debian 13 + Docker + Elastic Stack</h2><p>Elasticsearch, Kibana and Fleet Server (Docker Compose in /opt/elk)</p><p>Credentials: /opt/elk/.env inside the VM</p></div>"
+VM_DONE="yes"
+msg_ok "VM created (ID: ${VMID})"
 
-qm set $VMID --agent enabled=1 >/dev/null
-
-msg_ok "VM Created (ID: ${BL}${VMID}${CL})"
-
-DESCRIPTION="<div align='center'><h2>Debian 13 + Docker + Elasticsearch</h2><p>3-node Elasticsearch cluster with Kibana</p><p>RAM: ${RAM_SIZE}MB | CPU: ${CORE_COUNT} cores | Disk: ${DISK_SIZE}</p><p style='font-size:12px; color:#666;'>Docker userns-remap enabled | vm.max_map_count configured</p></div>"
-qm set "$VMID" -description "$DESCRIPTION" >/dev/null
-
-if (whiptail --backtitle "Proxmox VE - Debian 13 + ELK" --title "START VM" --yesno "Start the VM now?" --defaultno 10 60); then
-  msg_info "Starting VM"
-  qm start $VMID
-  msg_ok "VM Started"
-  START_VM="yes"
+if [ "$ASSUME_YES" != "yes" ]; then
+  if whiptail --backtitle "$BACKTITLE" --title "START VM" --yesno "Start the VM now?" 9 60; then
+    START_VM="yes"
+  else
+    START_VM="no"
+  fi
 fi
 
-echo -e "\n${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "${GN}  ✅ Debian 13 + Docker + Elasticsearch Stack Created!${CL}"
-echo -e "${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "  🆔 VM ID:       ${BL}${VMID}${CL}"
-echo -e "  🏠 Name:        ${BL}${HN}${CL}"
-echo -e "  💾 Disk:        ${BL}${DISK_SIZE}${CL}"
-echo -e "  🧠 CPU:         ${BL}${CORE_COUNT} cores${CL}"
-echo -e "  🛠️  RAM:         ${BL}${RAM_SIZE}MB${CL}"
-echo -e "  📦 Storage:     ${BL}${STORAGE}${CL}"
-echo -e "  🐋 Docker:      ${GN}Installed with userns-remap${CL}"
-echo -e "  🔍 ELK Stack:   ${GN}3-node Elasticsearch + Kibana${CL}"
-if [ "$START_VM" == "yes" ]; then
-  echo -e "  ▶️  Status:      ${GN}Running${CL}"
+VM_IP=""
+if [ "$START_VM" = "yes" ]; then
+  msg_info "Starting the VM"
+  quiet qm start "$VMID"
+  msg_ok "VM started"
+
+  msg_info "Waiting for the VM to report its IP address"
+  for _ in $(seq 1 36); do
+    VM_IP="$(qm guest cmd "$VMID" network-get-interfaces 2>/dev/null |
+      grep -oE '"ip-address" *: *"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' |
+      grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | grep -v '^127\.' | head -n 1 || true)"
+    if [ -n "$VM_IP" ]; then break; fi
+    sleep 5
+  done
+  if [ -n "$VM_IP" ]; then
+    msg_ok "VM IP address: ${VM_IP}"
+  else
+    msg_error "The VM did not report an IP address yet; look it up in the Proxmox console"
+  fi
+fi
+HOST_LABEL="${VM_IP:-<vm-ip>}"
+
+# --------------------------------------------------------------- summary ----
+
+echo
+echo "${GN}═══════════════════════════════════════════════════════════${CL}"
+echo "${GN}  ✅ VM ${VMID} (${HN}) created${CL}"
+echo "${GN}═══════════════════════════════════════════════════════════${CL}"
+echo
+if [ "$START_VM" = "yes" ]; then
+  echo "  The Elastic Stack is now being installed inside the VM. This takes"
+  echo "  about 10 minutes; the URLs below work once it has finished."
 else
-  echo -e "  ⏸️  Status:      ${YW}Stopped${CL}"
+  echo "  The VM is stopped. On its first boot it installs the Elastic Stack,"
+  echo "  which takes about 10 minutes."
 fi
-echo -e "${GN}═══════════════════════════════════════════════════════════${CL}"
-echo -e "\n  ${BL}Login Credentials:${CL}"
-echo -e "    • Root password: ${GN}${ROOT_PASSWORD}${CL}"
-echo -e "    • Username: ${GN}debian${CL}"
-echo -e "    • Password: ${GN}debian${CL}"
-echo -e "    • Sudo access: ${GN}Yes (passwordless)${CL}"
-echo -e "    • Docker access: ${GN}Yes (docker group member)${CL}"
-echo -e "\n  ${BL}Elasticsearch Credentials:${CL}"
-echo -e "    • Elastic user: ${GN}elastic${CL}"
-echo -e "    • Elastic pass: ${GN}${ELASTIC_PASSWORD}${CL}"
-echo -e "    • Kibana user:  ${GN}kibana_system${CL}"
-echo -e "    • Kibana pass:  ${GN}${KIBANA_PASSWORD}${CL}"
-echo -e "\n  ${BL}ELK Stack Configuration:${CL}"
-echo -e "    • Location: ${YW}/docker/elk/${CL}"
-echo -e "    • Elasticsearch: ${YW}https://<vm-ip>:9200${CL}"
-echo -e "    • Kibana: ${YW}http://<vm-ip>:5601${CL}"
-echo -e "    • Fleet Server: ${YW}https://<vm-ip>:8220${CL}"
-echo -e "    • Kernel: ${GN}vm.max_map_count=262144 (configured)${CL}"
-echo -e "    • Credentials: ${YW}/docker/elk/.env${CL}"
-echo -e "\n  ${BL}Automated Setup:${CL}"
-echo -e "    • ${GN}First boot:${CL} ELK stack and Fleet server start automatically"
-echo -e "    • ${GN}Subsequent boots:${CL} Services remain enabled but skip re-initialization"
-echo -e "    • ${GN}State files:${CL} /var/lib/elk/.elk-initialized, .fleet-initialized"
-echo -e "\n  ${BL}Useful Commands:${CL}"
-echo -e "    • Monitor stack: ${YW}cd /docker/elk && docker compose ps${CL}"
-echo -e "    • View logs: ${YW}docker compose logs -f${CL}"
-echo -e "    • Restart stack: ${YW}docker compose restart${CL}"
-echo -e "    • Stop stack: ${YW}docker compose down${CL}"
-echo -e "    • Re-run setup: ${YW}rm /var/lib/elk/.* && reboot${CL}\n"
+echo "  Follow the progress inside the VM with:  journalctl -fu elk-firstboot"
+echo
+echo "  ${BL}VM login${CL} (console or SSH)"
+echo "    • User:          ${GN}debian${CL}  (sudo with password)"
+echo "    • Password:      ${GN}${DEBIAN_PASSWORD}${CL}"
+echo "    • Root password: ${GN}${ROOT_PASSWORD}${CL}  (console only)"
+if [ -n "$SSH_PUBKEY_FILE" ]; then
+  echo "    • SSH key:       ${SSH_PUBKEY_FILE} is authorized for 'debian'"
+fi
+echo
+echo "  ${BL}Elastic Stack${CL}"
+echo "    • Kibana:         ${YW}https://${HOST_LABEL}:5601${CL}"
+echo "    • Elasticsearch:  ${YW}https://${HOST_LABEL}:9200${CL}"
+echo "    • Fleet Server:   ${YW}https://${HOST_LABEL}:8220${CL}"
+echo "    • Username:       ${GN}elastic${CL}"
+echo "    • Password:       ${GN}${ELASTIC_PASSWORD}${CL}"
+echo
+echo "  ${BL}Inside the VM${CL}"
+echo "    • Settings and credentials:  /opt/elk/.env"
+echo "    • CA certificate:            /opt/elk/ca.crt"
+echo "    • Install log:               /var/log/elk-install.log"
+echo "    • Status:                    cd /opt/elk && sudo docker compose ps"
+echo
+echo "  ${RD}Save these passwords now; they are not shown again.${CL}"
+echo "  The certificates are issued for the IP address the VM has on its first"
+echo "  boot, so give it a static address or a DHCP reservation."
+echo
