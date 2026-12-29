@@ -36,7 +36,7 @@ Follow it inside the VM with `journalctl -fu elk-firstboot`.
 
 | Component | Port | Notes |
 |-----------|------|-------|
-| Elasticsearch | 9200 (HTTPS) | 3 nodes with 8GB+ RAM, otherwise 1 node |
+| Elasticsearch | 9200 (HTTPS) | 1 node, or 3 nodes with 16GB+ RAM |
 | Kibana | 5601 (HTTPS) | Log in as `elastic` |
 | Fleet Server | 8220 (HTTPS) | Enrolled, with Fleet hosts and output preconfigured |
 | Docker CE | - | With userns-remap when the installer installs Docker itself |
@@ -51,10 +51,12 @@ Follow it inside the VM with `journalctl -fu elk-firstboot`.
 
 | | Minimum | Recommended |
 |---|---------|-------------|
-| RAM | 4GB (single node) | 8GB+ (three nodes) |
+| RAM | 4GB (single node) | 8GB (single node), 16GB+ (three nodes) |
 | Free disk | 20GB | 50GB+ |
 | CPU | 2 cores | 4+ cores, x86-64-v2 |
 
+- 4GB is a bare minimum: everything runs, but with almost no memory to spare
+  and a slow first start. Use 8GB for anything beyond a quick trial.
 - Debian 11+, Ubuntu 20.04+ or a derivative, amd64, with internet access.
 - For the Proxmox script: Proxmox VE 8.0 or newer. `libguestfs-tools` is
   installed on the host if missing.
@@ -67,7 +69,7 @@ Set these as environment variables, for example
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `STACK_VERSION` | `9.6.0` | Elastic Stack version |
-| `ELK_NODES` | `3` with 8GB+ RAM, else `1` | Elasticsearch nodes (1 or 3) |
+| `ELK_NODES` | `3` with 16GB+ RAM, else `1` | Elasticsearch nodes (1 or 3) |
 | `ELK_HOST` | primary IPv4 address | IP or DNS name clients use to reach the host |
 | `ELK_DIR` | `/opt/elk` | Installation directory |
 | `BIND_ADDRESS` | `0.0.0.0` | Address the ports are published on |
@@ -75,7 +77,11 @@ Set these as environment variables, for example
 | `ELK_SKIP_FLEET` | `no` | `yes` skips the Fleet Server setup |
 | `ELASTIC_PASSWORD`, `KIBANA_PASSWORD` | random | Preset passwords for a new installation |
 
-`--yes` skips the confirmation prompt.
+`--yes` skips the confirmation prompt. `--renew-certs` issues new TLS
+certificates on an existing installation (see Troubleshooting).
+
+Three nodes on one host do not add redundancy, they only use more memory, so
+a single node is the default below 16GB.
 
 The installer is safe to run again. It keeps the existing passwords, keys and
 data, rewrites `docker-compose.yml` (the previous files are kept as `.bak`),
@@ -96,7 +102,7 @@ environment variables:
 | `VMID` | next free ID | VM ID |
 | `VM_NAME` | `elk-docker` | VM name and hostname |
 | `STORAGE` | the only pool, otherwise required | Storage pool for the disks |
-| `RAM_SIZE` | `8192` | Memory in MB (minimum 4096) |
+| `RAM_SIZE` | `8192` | Memory in MB (minimum 4096; 16384 or more gives three nodes) |
 | `DISK_SIZE` | `50` | Disk in GB (minimum 30) |
 | `CORE_COUNT` | `4` | CPU cores |
 | `BRIDGE` | `vmbr0` | Network bridge |
@@ -130,6 +136,12 @@ Give the VM a static address or a DHCP reservation.
 2. In Kibana, open **Fleet → Add agent**, pick a policy and copy the install
    command.
 3. Add `--certificate-authorities=/path/to/ca.crt` to that command.
+
+The agent needs the CA file to trust Fleet Server. Trust in Elasticsearch is
+part of the Fleet output the installer configures, so nothing else is needed.
+On a single-node installation, agent data is stored without replica shards
+(`logs@custom`, `metrics@custom`, `traces@custom` and `synthetics@custom`
+component templates), which keeps the cluster green.
 
 ## Management
 
@@ -181,7 +193,11 @@ Read the Elastic upgrade notes before moving to a new major version.
   add rules to the `DOCKER-USER` iptables chain.
 - **Certificates:** browsers show a warning until you import `/opt/elk/ca.crt`.
   For public access, put a reverse proxy with a trusted certificate in front
-  of Kibana.
+  of Kibana. The CA is valid for 10 years and the service certificates for 3;
+  the installer prints the expiry dates, and `--renew-certs` issues new ones.
+- **Keys:** each container only gets the CA certificate and its own key pair.
+  The CA private key stays in the `elk_certs` volume, which only the one-shot
+  `setup` container mounts.
 - **Credentials:** `/opt/elk/.env` is readable by root only. The `elastic`
   user is a superuser; create personal accounts in Kibana for daily use.
 
@@ -202,18 +218,21 @@ docker compose ps
 docker compose logs <service>
 ```
 
-**Out of memory.** Lower `ES_MEM_LIMIT` in `/opt/elk/.env`, or use a single
-node on a fresh installation (`ELK_NODES=1`), then run `docker compose up -d`.
+**Out of memory.** Change `ES_MEM_LIMIT` in `/opt/elk/.env` and run
+`docker compose up -d`, or give the host more memory.
 
-**The host address changed.** The certificates no longer match. On a fresh
-installation the simplest fix is to start over:
+**The host address changed, or the certificates are about to expire.** Issue
+new certificates for the current address. The CA stays the same, so enrolled
+agents and imported CA certificates keep working. All containers restart.
 
 ```bash
-cd /opt/elk
-sudo docker compose --profile fleet down -v   # deletes all Elasticsearch data
-sudo rm /opt/elk/.env
-sudo bash elk-docker-install.sh
+sudo bash elk-docker-install.sh --renew-certs
 ```
+
+To use a DNS name or a specific address, add it:
+`sudo ELK_HOST=elk.example.com bash elk-docker-install.sh --renew-certs`.
+Agents that were enrolled with the old address must be able to reach the new
+one; re-enroll them if they cannot.
 
 ## License
 

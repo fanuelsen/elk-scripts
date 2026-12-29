@@ -35,7 +35,11 @@ for arg in "$@"; do
   case "$arg" in
   -y | --yes) ASSUME_YES="yes" ;;
   -h | --help)
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    if [ -f "$0" ]; then
+      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    else
+      echo "Usage: debian13-elk-docker.sh [--yes]  (settings are described in the README)"
+    fi
     exit 0
     ;;
   *)
@@ -109,7 +113,7 @@ get_valid_nextid() {
       try_id=$((try_id + 1))
       continue
     fi
-    if lvs --noheadings -o lv_name 2>/dev/null | grep -qE "(^|[-_])${try_id}($|[-_])"; then
+    if grep -qE "(^|[-_])${try_id}($|[-_])" <<<"$(lvs --noheadings -o lv_name 2>/dev/null)"; then
       try_id=$((try_id + 1))
       continue
     fi
@@ -303,7 +307,7 @@ UNIT_EOF
 
 msg_info "Customizing the image (packages, users, first-boot installer)"
 CUSTOMIZE_ARGS=(-q -a "$FILE"
-  --install qemu-guest-agent,sudo,openssh-server,ca-certificates,curl
+  --install "qemu-guest-agent,sudo,openssh-server,ca-certificates,curl"
   --hostname "$HN"
   --run-command "useradd -m -s /bin/bash -G sudo debian"
   --root-password "file:$TEMP_DIR/root.pw"
